@@ -732,6 +732,12 @@ nav a.sb-link.active{
   background:var(--surface);
 }
 .sb-footer .btn{flex:1;min-width:calc(50% - .25rem)}
+.sb-travel-ad{flex:0 0 100%;display:flex;flex-direction:column;gap:.22rem;padding:.7rem .8rem;margin-bottom:.15rem;border:1px solid var(--border);border-radius:var(--r2);background:linear-gradient(135deg,var(--gold-a10),var(--surface));color:var(--text);text-decoration:none;transition:border-color .18s,transform .18s}
+.sb-travel-ad:hover{border-color:var(--gold);transform:translateY(-1px)}
+.sb-travel-kicker{font-family:var(--font-m);font-size:.52rem;letter-spacing:.13em;color:var(--gold);text-transform:uppercase}
+.sb-travel-ad strong{font-family:var(--font-u);font-size:.83rem}
+.sb-travel-ad small{font-size:.66rem;line-height:1.35;color:var(--text3)}
+.sb-travel-cta{font-size:.67rem;color:var(--gold);font-weight:700;margin-top:.12rem}
 
 /* ── MOBILE TOPBAR ── */
 .mobile-topbar{
@@ -1755,12 +1761,12 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       <button class="auth-tab" id="tabRegister" onclick="switchAuthTab('register')">Registrati</button>
     </div>
     <div id="authError" class="auth-error"></div>
-    <div id="formLogin">
-      <div class="form-group"><label>Username o Email</label><input type="text" id="loginUser" placeholder="nome.cognome" autocomplete="username"></div>
-      <div class="form-group"><label>Password</label><input type="password" id="loginPass" placeholder="••••••••" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()"></div>
-      <button class="btn btn-gold w-full" style="margin-top:.6rem;justify-content:center;letter-spacing:.12em" onclick="doLogin()">→ &nbsp;Entra nel Portale</button>
+    <form id="formLogin" onsubmit="event.preventDefault();doLogin()" autocomplete="on">
+      <div class="form-group"><label for="loginUser">Username o Email</label><input type="text" id="loginUser" name="username" placeholder="nome.cognome" autocomplete="username"></div>
+      <div class="form-group"><label for="loginPass">Password</label><input type="password" id="loginPass" name="password" placeholder="••••••••" autocomplete="current-password"></div>
+      <button type="submit" class="btn btn-gold w-full" style="margin-top:.6rem;justify-content:center;letter-spacing:.12em">→ &nbsp;Entra nel Portale</button>
       <div class="auth-link" onclick="openPasswordDimenticata()">Password dimenticata?</div>
-    </div>
+    </form>
     <div id="formRegister" class="hidden">
       <div class="form-row-2">
         <div class="form-group"><label>Username *</label><input type="text" id="regUser" placeholder="mario.rossi"></div>
@@ -1769,6 +1775,10 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       <div class="form-row-2">
         <div class="form-group"><label>Nome *</label><input type="text" id="regNome" placeholder="Mario"></div>
         <div class="form-group"><label>Cognome *</label><input type="text" id="regCognome" placeholder="Rossi"></div>
+      </div>
+      <div class="form-row-2">
+        <div class="form-group"><label for="regAcademyYear">Anno *</label><select id="regAcademyYear" onchange="aggiornaCompagnieRegistrazione()"><option value="">Seleziona anno</option><option value="1">1° anno</option><option value="2">2° anno</option></select></div>
+        <div class="form-group"><label for="regAcademyCompany">Compagnia *</label><select id="regAcademyCompany" disabled><option value="">Prima seleziona l’anno</option></select></div>
       </div>
       <div class="form-row-2">
         <div class="form-group"><label>Password *</label><input type="password" id="regPass" placeholder="min 12 caratteri" autocomplete="new-password"></div>
@@ -1825,13 +1835,14 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
         <a class="sb-link" onclick="showPage('bacheca',this);closeDrawer()"><span class="sb-icon">📢</span>Bacheca Annunci</a>
         <a class="sb-link" onclick="showPage('shop-kaps',this);closeDrawer()"><span class="sb-icon">🛍️</span>Shop</a>
       </nav>
-      <div class="sb-section" id="drawer-section-compagnia">7 Compagnia</div>
+      <div class="sb-section"><span id="drawer-section-compagnia">La tua Compagnia</span></div>
       <nav id="drawer-nav-compagnia">
-        <a class="sb-link" onclick="showPage('rapportini-pasti',this);closeDrawer()"><span class="sb-icon">🍽</span>Rapportini pasti</a>
+        <a class="sb-link" data-company-permission onclick="showPage('rapportini-pasti',this);closeDrawer()"><span class="sb-icon">🍽</span>Rapportini pasti</a>
         <a class="sb-link" data-company-permission onclick="showPage('comunicazioni',this);closeDrawer()"><span class="sb-icon">💬</span>Comunicazioni<span class="chat-unread-badge"></span></a>
         <a class="sb-link" data-company-permission onclick="showPage('voti',this);closeDrawer()"><span class="sb-icon">🎓</span>Voti &amp; Registro</a>
         <a class="sb-link" data-company-permission onclick="showPage('liste',this);closeDrawer()"><span class="sb-icon">📋</span>Liste</a>
         <a class="sb-link" data-company-permission onclick="showPage('calendario',this);closeDrawer()"><span class="sb-icon">📅</span>Calendario</a>
+        <div class="sb-link" data-company-locked style="display:none;color:var(--text3)"><span class="sb-icon">🔒</span>Accesso in attivazione</div>
       </nav>
       <div class="sb-section" id="drawer-section-strumenti">Strumenti</div>
       <!-- Popolata da renderToolsNav() a partire dal registro TOOLS -->
@@ -1842,6 +1853,7 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       </nav>
     </div>
     <div class="sb-footer">
+      <a class="sb-travel-ad" href="https://licenza-travel-955u.onrender.com/#viaggi" target="_blank" rel="noopener noreferrer"><span class="sb-travel-kicker">IDEA PER LA LICENZA</span><strong>✈ Viaggi per militari</strong><small>Proposte e itinerari pensati per gli allievi ufficiali.</small><span class="sb-travel-cta">Scopri i viaggi ↗</span></a>
       <button class="btn btn-sm w-full" style="justify-content:center" onclick="showPage('profilo',null);closeDrawer()">👤 Profilo</button>
       <button class="btn btn-sm btn-red" style="justify-content:center" onclick="doLogout()">⏻ Esci</button>
     </div>
@@ -1876,13 +1888,14 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
         <a class="sb-link active" onclick="showPage('bacheca',this)"><span class="sb-icon">📢</span>Bacheca Annunci</a>
         <a class="sb-link" onclick="showPage('shop-kaps',this)"><span class="sb-icon">🛍️</span>Shop</a>
       </nav>
-      <div class="sb-section" id="sb-section-compagnia">7 Compagnia</div>
+      <div class="sb-section"><span id="sb-section-compagnia">La tua Compagnia</span></div>
       <nav id="sb-nav-compagnia">
-        <a class="sb-link" onclick="showPage('rapportini-pasti',this)"><span class="sb-icon">🍽</span>Rapportini pasti</a>
+        <a class="sb-link" data-company-permission onclick="showPage('rapportini-pasti',this)"><span class="sb-icon">🍽</span>Rapportini pasti</a>
         <a class="sb-link" data-company-permission onclick="showPage('comunicazioni',this)"><span class="sb-icon">💬</span>Comunicazioni<span class="chat-unread-badge"></span></a>
         <a class="sb-link" data-company-permission onclick="showPage('voti',this)"><span class="sb-icon">🎓</span>Voti &amp; Registro</a>
         <a class="sb-link" data-company-permission onclick="showPage('liste',this)"><span class="sb-icon">📋</span>Liste</a>
         <a class="sb-link" data-company-permission onclick="showPage('calendario',this)"><span class="sb-icon">📅</span>Calendario</a>
+        <div class="sb-link" data-company-locked style="display:none;color:var(--text3)"><span class="sb-icon">🔒</span>Accesso in attivazione</div>
       </nav>
       <div class="sb-section" id="sb-section-strumenti">Strumenti</div>
       <!-- Popolata da renderToolsNav() a partire dal registro TOOLS: tutti gli
@@ -1894,6 +1907,7 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       </nav>
     </div>
     <div class="sb-footer">
+      <a class="sb-travel-ad" href="https://licenza-travel-955u.onrender.com/#viaggi" target="_blank" rel="noopener noreferrer"><span class="sb-travel-kicker">IDEA PER LA LICENZA</span><strong>✈ Viaggi per militari</strong><small>Proposte e itinerari pensati per gli allievi ufficiali.</small><span class="sb-travel-cta">Scopri i viaggi ↗</span></a>
       <button class="btn btn-sm w-full" style="justify-content:center" onclick="showPage('profilo',null)">Profilo</button>
       <button class="btn btn-sm btn-red w-full" style="justify-content:center" onclick="doLogout()">Esci</button>
     </div>
@@ -1922,7 +1936,7 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       <div class="card">
         <div class="card-header"><div class="card-title">Permessi Attivi</div></div>
         <div class="perm-grid">
-          <div class="perm-box"><div class="perm-box-label">🏛 Sezione 7 Compagnia<div style="font-size:.52rem;color:var(--text3);margin-top:.15rem;text-transform:none;letter-spacing:0">Include il Registro Voti e i Rapportini pasti</div></div><div class="perm-indicator" id="prof-perm-2comp">—</div></div>
+          <div class="perm-box"><div class="perm-box-label">🏛 Moduli della tua compagnia<div style="font-size:.52rem;color:var(--text3);margin-top:.15rem;text-transform:none;letter-spacing:0">Rapportini pasti, Comunicazioni, Voti, Liste e Calendario</div></div><div class="perm-indicator" id="prof-perm-2comp">—</div></div>
           <div class="perm-box"><div class="perm-box-label">🧰 Strumento: Gestione Finanze</div><div class="perm-indicator" id="prof-perm-finance">—</div></div>
           <div class="perm-box"><div class="perm-box-label">💬 Comunicazioni (scrittura)</div><div class="perm-indicator" id="prof-perm-com">—</div></div>
         </div>
@@ -1980,23 +1994,21 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
     <!-- ── SHOP ── -->
     <div class="page" id="page-shop-kaps">
       <div class="page-title"><em>Shop</em></div>
-      <div class="page-desc">Il mercatino dell’Accademia · compra e vendi tra allievi</div>
-      <div class="alert alert-info" style="margin-bottom:1rem">Il venditore e il suo numero non compaiono nell’annuncio. Dopo il pagamento confermato, solo chi ha comprato vede il numero per accordarsi.</div>
-      <div id="shopCommissionInfo" style="font-size:.75rem;color:var(--text2);margin:-.35rem 0 1rem">Pagamento Stripe al prezzo indicato. La piattaforma trattiene il 15%; il saldo netto al venditore viene consegnato dall’amministrazione.</div>
+      <div class="page-desc">Bacheca gratuita per comprare e vendere tra allievi. Contatta direttamente il venditore.</div>
+      <div class="alert alert-info" style="margin-bottom:1rem">Pubblicare e consultare gli annunci è gratuito. Pagamento e consegna si concordano direttamente tra le persone.</div>
       <div id="shopSellerPanel" class="card" style="margin-bottom:1rem">
         <div class="card-header"><div class="card-title">Pubblica un articolo</div></div>
         <div class="form-row-2">
           <div class="form-group"><label for="shopItemName">Nome articolo</label><input id="shopItemName" maxlength="120" placeholder="es. Kebab"></div>
-          <div class="form-group"><label for="shopItemPrice">Prezzo in euro</label><input id="shopItemPrice" type="number" min="0.50" max="10000" step="0.01" placeholder="10,00"></div>
+          <div class="form-group"><label for="shopItemPrice">Prezzo in euro</label><input id="shopItemPrice" type="number" min="0" max="10000" step="0.01" placeholder="10,00"></div>
         </div>
         <div class="form-row-2">
           <div class="form-group"><label for="shopItemCategory">Categoria</label><select id="shopItemCategory"><option value="abbigliamento">Abbigliamento</option><option value="elettronica">Elettronica</option><option value="libri">Libri e studio</option><option value="sport">Sport</option><option value="altro" selected>Altro</option></select></div>
-          <div class="form-group"><label for="shopItemDescription">Descrizione · facoltativa</label><textarea id="shopItemDescription" maxlength="800" rows="3" placeholder="Condizioni, taglia, dettagli…"></textarea><small class="text-muted">Non inserire numeri, email, link o profili social. I contatti si sbloccano dopo l’acquisto.</small></div>
+          <div class="form-group"><label for="shopItemDescription">Descrizione · facoltativa</label><textarea id="shopItemDescription" maxlength="800" rows="3" placeholder="Condizioni, taglia, dettagli…"></textarea></div>
         </div>
-        <div class="form-group"><label for="shopSellerPhone">Numero di telefono</label><input id="shopSellerPhone" type="tel" maxlength="25" placeholder="+39 …"><small class="text-muted">Resta privato fino al completamento di un acquisto.</small></div>
+        <div class="form-group"><label for="shopSellerPhone">Come contattarti *</label><input id="shopSellerPhone" type="text" maxlength="120" placeholder="Telefono, email o altro recapito"><small class="text-muted">Il recapito sarà visibile nell’annuncio.</small></div>
         <div style="display:flex;justify-content:flex-end;gap:.5rem"><button id="shopCancelEdit" class="btn hidden" onclick="annullaModificaShop()">Annulla</button><button id="shopSaveButton" class="btn btn-gold" onclick="salvaShopArticolo()">＋ Pubblica annuncio</button></div>
       </div>
-      <div id="shopAdminSettlements" class="card hidden" style="margin-bottom:1rem"><div class="card-header"><div class="card-title">Saldi da consegnare</div><button class="btn btn-sm" onclick="caricaShopSaldi()">↻ Aggiorna</button></div><div id="shopSettlementsList"></div></div>
       <div style="display:flex;gap:.7rem;align-items:center;margin-bottom:1rem;flex-wrap:wrap">
         <input id="shopSearch" type="search" placeholder="Cerca per nome articolo…" oninput="cercaShopArticoli()" style="flex:1;min-width:220px">
         <select id="shopCategoryFilter" onchange="caricaShopArticoli()" style="min-width:170px"><option value="">Tutte le categorie</option><option value="abbigliamento">Abbigliamento</option><option value="elettronica">Elettronica</option><option value="libri">Libri e studio</option><option value="sport">Sport</option><option value="altro">Altro</option></select>
@@ -2099,15 +2111,13 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
     <!-- ── RAPPORTINI PASTI ── -->
     <div class="page" id="page-rapportini-pasti">
       <div class="page-title">Rapportini <em>Pasti</em></div>
-      <div class="page-desc">Accesso per gli utenti registrati · ogni esportazione costa 1 credito · gli amministratori gestiscono le variazioni del prospetto</div>
+      <div class="page-desc">Prospetto della tua compagnia · esportazioni Excel incluse nell’accesso · gli amministratori gestiscono le variazioni</div>
       <div class="card" style="margin-bottom:1rem">
         <div style="display:flex;gap:.8rem;align-items:end;justify-content:space-between;flex-wrap:wrap">
           <div class="form-group" style="margin:0;min-width:190px"><label for="mealDate">Data</label><input type="date" id="mealDate" onchange="cambiaDataPasti(this.value)"></div>
           <div style="display:flex;gap:.5rem;flex-wrap:wrap">
             <button class="btn btn-gold" id="mealTabDay" onclick="cambiaVistaPasti('day')">Giornata</button>
             <button class="btn" id="mealTabForecast" onclick="cambiaVistaPasti('forecast')">Previsionale domani</button>
-            <span id="mealCreditBalance" class="btn" aria-live="polite">Crediti: …</span>
-            <button class="btn" id="mealBuyCreditsButton" onclick="acquistaCreditiPasti()">1 € · 3 esportazioni</button>
             <button class="btn btn-gold" id="mealExportButton" onclick="esportaRapportinoPasti()">⬇ Esporta Excel</button>
           </div>
         </div>
@@ -2115,7 +2125,7 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
           <input type="checkbox" id="mealAllServito" onchange="impostaTuttiServito(this)">
           Tutti al servito per colazione, pranzo e cena
         </label>
-        <div class="text-muted" style="font-size:.68rem;margin-top:.6rem">Acquista un pacchetto da 3 crediti a 1 €; ogni file Excel scaricato consuma 1 credito. PayPal e Apple Pay sono disponibili quando attivati sul conto pagamenti.</div>
+        <div class="text-muted" style="font-size:.68rem;margin-top:.6rem">L’esportazione Excel è inclusa nell’accesso ai moduli della compagnia.</div>
       </div>
       <div id="mealCounts" class="grid-3" style="margin-bottom:1rem"></div>
       <div id="mealMessage"></div>
@@ -2140,6 +2150,11 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
         <span class="coffee-support-copy"><strong>Offri un caffè</strong><small>Il portale ti è utile? Puoi sostenerne volontariamente lo sviluppo.</small></span>
         <span class="coffee-support-action">Sostieni il portale <b aria-hidden="true">↗</b></span>
       </button>
+      <button type="button" class="coffee-support-card" onclick="showPage('feedback',null)">
+        <span class="coffee-support-icon" aria-hidden="true">💬</span>
+        <span class="coffee-support-copy"><strong>Feedback</strong><small>Scrivi agli amministratori per fare una domanda o condividere un’idea.</small></span>
+        <span class="coffee-support-action">Invia un messaggio <b aria-hidden="true">→</b></span>
+      </button>
       <div class="tools-grid" id="toolsGrid"></div>
     </div>
 
@@ -2163,6 +2178,15 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
         </div>
       </section>
       <button class="btn coffee-back" onclick="showPage('strumenti',null)">← Torna agli strumenti</button>
+    </div>
+
+    <div class="page" id="page-feedback">
+      <div class="page-title">Invia un <em>feedback</em></div>
+      <div class="page-desc">Domande, problemi o idee? Il messaggio arriverà agli amministratori.</div>
+      <div class="card" style="max-width:760px">
+        <div class="form-group"><label for="feedbackMessage">Il tuo messaggio</label><textarea id="feedbackMessage" maxlength="2000" rows="7" placeholder="Scrivi qui…" oninput="document.getElementById('feedbackChars').textContent=this.value.length"></textarea><small class="text-muted"><span id="feedbackChars">0</span>/2000 caratteri</small></div>
+        <div style="display:flex;justify-content:flex-end;gap:.5rem"><button class="btn" onclick="showPage('strumenti',null)">Annulla</button><button class="btn btn-gold" id="feedbackSendButton" onclick="inviaFeedback()">Invia agli amministratori</button></div>
+      </div>
     </div>
 
     <!-- ── STRUMENTO NON SBLOCCATO ── -->
@@ -2221,7 +2245,7 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
     <div class="page" id="page-voti">
       <div class="page-title">Registro <em>Voti</em></div>
       <div class="page-desc">Università · Ginnastica · Militare · Punizioni</div>
-      <div id="voti-locked" class="hidden card"><div class="locked-state"><div class="locked-icon">🔒</div><div class="locked-title">Accesso Non Autorizzato</div><div class="locked-desc">Il Registro Voti fa parte della sezione <strong>7 Compagnia</strong>.<br>Contatta un amministratore per richiedere l'accesso.</div></div></div>
+      <div id="voti-locked" class="hidden card"><div class="locked-state"><div class="locked-icon">🔒</div><div class="locked-title">Accesso non ancora attivo</div><div class="locked-desc">Il Registro Voti fa parte dei moduli della tua compagnia.<br>L’amministrazione li abiliterà quando l’accesso della compagnia sarà attivo.</div></div></div>
       <div id="voti-content">
         <!-- L'anno selezionato determina quali voti si vedono e si modificano.
              Le opzioni sono generate da ANNI_CORSO in app.js. -->
@@ -2386,6 +2410,15 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
       <div class="page-title">Gestione <em>Utenti</em></div>
       <div class="page-desc">Ruoli · Permessi · Account registrati</div>
       <div class="card" style="margin-bottom:1.2rem">
+        <div class="card-header"><div class="card-title">Accesso per compagnia</div><button class="btn btn-sm" onclick="caricaAccessoCompagnieAdmin()">↻ Aggiorna</button></div>
+        <div class="text-muted" style="margin-bottom:.7rem">Quando una compagnia acquista l’accesso, abilitala qui: i suoi utenti potranno usare i moduli della compagnia. Puoi anche gestire eccezioni dai permessi del singolo utente.</div>
+        <div id="adminCompanyAccessList" class="grid-2"><div class="caricamento">Caricamento compagnie…</div></div>
+      </div>
+      <div class="card" style="margin-bottom:1.2rem">
+        <div class="card-header"><div class="card-title">Feedback ricevuti</div><button class="btn btn-sm" onclick="caricaFeedbackAdmin()">↻ Aggiorna</button></div>
+        <div id="adminFeedbackList"><div class="text-muted" style="padding:.7rem">Caricamento feedback…</div></div>
+      </div>
+      <div class="card" style="margin-bottom:1.2rem">
         <div class="card-header"><div class="card-title">Ruoli e Permessi Comunicazioni</div></div>
         <div style="display:flex;flex-wrap:wrap;gap:.6rem;margin-bottom:.8rem">
           <span class="role-badge role-tenente">🎖 Tenente</span>
@@ -2412,10 +2445,10 @@ input,select,textarea{font-family:var(--font-u)!important;border-radius:10px!imp
             <input type="text" id="adminSearch" placeholder="Cerca per nome, cognome o username…" autocomplete="off" oninput="scheduleAdminSearch()">
           </div>
         </div>
-        <div class="alert alert-info" style="margin-bottom:.9rem">ℹ Tutti i permessi di un utente (schedario 7 Compagnia, singoli strumenti, amministrazione) si gestiscono dal pulsante <strong>⚙ Permessi</strong>: è il punto centrale unico e resta valido man mano che si aggiungono nuovi strumenti.</div>
+        <div class="alert alert-info" style="margin-bottom:.9rem">ℹ I permessi individuali (eccezioni, strumenti e ruolo) si gestiscono dal pulsante <strong>⚙ Permessi</strong>. L’accesso commerciale ai moduli si abilita una volta per compagnia dal riquadro qui sopra.</div>
         <div style="overflow-x:auto">
           <table class="data-table">
-            <thead><tr><th>ID</th><th>Username</th><th>Nome</th><th>Ruolo</th><th>Registrato</th><th>Permessi attivi</th><th></th></tr></thead>
+            <thead><tr><th>ID</th><th>Username</th><th>Nome</th><th>Compagnia</th><th>Ruolo</th><th>Registrato</th><th>Permessi attivi</th><th></th></tr></thead>
             <tbody id="adminUserBody"></tbody>
           </table>
         </div>

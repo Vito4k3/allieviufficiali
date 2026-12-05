@@ -65,8 +65,11 @@ const DB_CONFIG = {
 // nuova invece di restituire un 500 all'utente.
 const ERRORI_CONNESSIONE = new Set([
   'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR',
-  'PROTOCOL_SEQUENCE_TIMEOUT', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
-  'ECONNREFUSED', 'ER_CON_COUNT_ERROR', 'ER_SERVER_SHUTDOWN'
+  'PROTOCOL_ENQUEUE_AFTER_QUIT', 'PROTOCOL_SEQUENCE_TIMEOUT',
+  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED',
+  'ER_CON_COUNT_ERROR', 'ER_SERVER_SHUTDOWN', 'ER_SERVER_LOST',
+  'ER_NET_READ_INTERRUPTED', 'ER_NET_WRITE_INTERRUPTED',
+  'POOL_ENQUEUELIMIT'
 ]);
 function eErroreDiConnessione(e) {
   return !!e && (ERRORI_CONNESSIONE.has(e.code) || e.fatal === true);
@@ -157,52 +160,6 @@ async function accreditaCreditiStripe(session) {
   }
 }
 
-async function accreditaAcquistoShop(session) {
-  if (session?.payment_status !== 'paid' || session.mode !== 'payment' || session.currency !== 'eur'
-      || session.metadata?.purpose !== 'shop_kaps_listing') return;
-  const listingId = Number(session.metadata?.listing_id);
-  const buyerId = Number(session.metadata?.buyer_id);
-  if (!Number.isInteger(listingId) || listingId <= 0 || !Number.isInteger(buyerId) || buyerId <= 0 || !session.id) return;
-  const c = await db();
-  const connection = await c.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [rows] = await connection.execute(
-      'SELECT id,price_cents,status,pending_buyer_id,pending_session_id,pending_commission_percent,pending_commission_cents,pending_seller_net_cents FROM shop_kaps_listings WHERE id=? FOR UPDATE', [listingId]
-    );
-    const listing = rows[0];
-    if (!listing || Number(listing.pending_buyer_id) !== buyerId || listing.pending_session_id !== session.id
-        || Number(session.amount_total) !== Number(listing.price_cents)) {
-      await connection.rollback();
-      return;
-    }
-    // Migrazione morbida: completa eventuali Checkout creati dalla versione
-    // precedente, che non salvava ancora la ripartizione della commissione.
-    const commissionPercent = listing.pending_commission_percent == null
-      ? shopCommissionPercent() : Number(listing.pending_commission_percent);
-    const commissionCents = listing.pending_commission_cents == null
-      ? Math.round(Number(listing.price_cents) * commissionPercent / 100) : Number(listing.pending_commission_cents);
-    const sellerNetCents = listing.pending_seller_net_cents == null
-      ? Number(listing.price_cents) - commissionCents : Number(listing.pending_seller_net_cents);
-    if (session.metadata?.commission_cents != null
-        && (Number(session.metadata?.commission_percent) !== commissionPercent
-          || Number(session.metadata?.commission_cents) !== commissionCents
-          || Number(session.metadata?.seller_net_cents) !== sellerNetCents)) {
-      await connection.rollback();
-      return;
-    }
-    await connection.execute(
-      `UPDATE shop_kaps_listings SET status='purchased',buyer_id=?,stripe_session_id=?,commission_percent=?,commission_cents=?,seller_net_cents=?,purchased_at=CURRENT_TIMESTAMP,
-       pending_buyer_id=NULL,pending_session_id=NULL,pending_until=NULL,pending_commission_percent=NULL,pending_commission_cents=NULL,pending_seller_net_cents=NULL WHERE id=? AND status='available'`,
-      [buyerId, session.id, commissionPercent, commissionCents, sellerNetCents, listingId]
-    );
-    await connection.commit();
-  } catch (e) {
-    try { await connection.rollback(); } catch {}
-    throw e;
-  } finally { connection.release(); }
-}
-
 // Stripe richiede il corpo originale per verificare la firma del webhook; la
 // rotta è registrata prima del parser JSON generale.
 app.post('/api/payments/stripe/webhook', express.raw({ type: 'application/json', limit: '256kb' }), async (req, res) => {
@@ -212,16 +169,6 @@ app.post('/api/payments/stripe/webhook', express.raw({ type: 'application/json',
     const event = JSON.parse(req.body.toString('utf8'));
     if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
       await accreditaCreditiStripe(event.data?.object);
-      await accreditaAcquistoShop(event.data?.object);
-    } else if (event.type === 'checkout.session.expired' || event.type === 'checkout.session.async_payment_failed') {
-      const session = event.data?.object;
-      if (session?.id) {
-        const c = await db();
-        await c.execute(
-          'UPDATE shop_kaps_listings SET pending_buyer_id=NULL,pending_session_id=NULL,pending_until=NULL,pending_commission_percent=NULL,pending_commission_cents=NULL,pending_seller_net_cents=NULL WHERE pending_session_id=? AND status=\'available\'',
-          [session.id]
-        );
-      }
     }
     res.json({ received: true });
   } catch (e) {
@@ -593,6 +540,7 @@ async function initDB() {
       CREATE TABLE IF NOT EXISTS comunicazioni_chat (
         id VARCHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
+        company_id INT NOT NULL DEFAULT 2,
         content TEXT NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
@@ -608,6 +556,7 @@ async function initDB() {
       CREATE TABLE IF NOT EXISTS comunicazioni_posts (
         id VARCHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
+        company_id INT NOT NULL DEFAULT 2,
         title VARCHAR(255) DEFAULT '',
         content LONGTEXT,
         file_name VARCHAR(255),
@@ -621,6 +570,7 @@ async function initDB() {
     await c.execute(`
       CREATE TABLE IF NOT EXISTS lists (
         id VARCHAR(64) PRIMARY KEY,
+        company_id INT NOT NULL DEFAULT 2,
         list_type VARCHAR(50) NOT NULL,
         list_date DATE NOT NULL,
         notes VARCHAR(500),
@@ -700,6 +650,41 @@ async function initDB() {
     try {
       await c.execute('ALTER TABLE users ADD COLUMN company_id INT NOT NULL DEFAULT 2');
     } catch(e) { /* già presente */ }
+    for (const migration of [
+      'ALTER TABLE users ADD COLUMN academy_year_no TINYINT UNSIGNED NULL',
+      'ALTER TABLE users ADD COLUMN academy_company_no TINYINT UNSIGNED NULL',
+      'ALTER TABLE comunicazioni_chat ADD COLUMN company_id INT NOT NULL DEFAULT 2',
+      'ALTER TABLE comunicazioni_posts ADD COLUMN company_id INT NOT NULL DEFAULT 2',
+      'ALTER TABLE lists ADD COLUMN company_id INT NOT NULL DEFAULT 2',
+      'ALTER TABLE calendar_events ADD COLUMN company_id INT NOT NULL DEFAULT 2'
+    ]) {
+      try { await c.execute(migration); }
+      catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') console.error('[MIGRAZIONE COMPAGNIE]', migration, e.code || '', e.message || e); }
+    }
+    // Gli account già presenti appartengono alla 7ª Compagnia: in passato
+    // era memorizzata con l'identificativo storico 2.
+    await c.execute('UPDATE users SET academy_year_no=2,academy_company_no=7 WHERE academy_company_no IS NULL OR academy_year_no IS NULL');
+    await c.execute(`
+      CREATE TABLE IF NOT EXISTS user_feedback (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        message VARCHAR(2000) NOT NULL,
+        status ENUM('new','read') NOT NULL DEFAULT 'new',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_feedback_status_created (status,created_at),
+        KEY idx_feedback_user (user_id,created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    await c.execute(`
+      CREATE TABLE IF NOT EXISTS company_access (
+        company_no TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+        modules_enabled TINYINT(1) NOT NULL DEFAULT 0,
+        updated_by INT NULL,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    for (let companyNo = 1; companyNo <= 10; companyNo++)
+      await c.execute('INSERT IGNORE INTO company_access (company_no,modules_enabled) VALUES (?,0)', [companyNo]);
     await c.execute(`
       CREATE TABLE IF NOT EXISTS shop_kaps_listings (
         id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -709,7 +694,7 @@ async function initDB() {
         category VARCHAR(30) NOT NULL DEFAULT 'altro',
         description VARCHAR(800) NOT NULL DEFAULT '',
         price_cents INT UNSIGNED NOT NULL,
-        seller_phone VARCHAR(30) NOT NULL,
+        seller_phone VARCHAR(120) NOT NULL,
         status ENUM('available','purchased') NOT NULL DEFAULT 'available',
         stripe_session_id VARCHAR(191) NULL UNIQUE,
         commission_percent DECIMAL(5,2) NOT NULL DEFAULT 15.00,
@@ -731,6 +716,7 @@ async function initDB() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
     for (const migration of [
+      'ALTER TABLE shop_kaps_listings MODIFY COLUMN seller_phone VARCHAR(120) NOT NULL',
       "ALTER TABLE shop_kaps_listings ADD COLUMN category VARCHAR(30) NOT NULL DEFAULT 'altro'",
       "ALTER TABLE shop_kaps_listings ADD COLUMN description VARCHAR(800) NOT NULL DEFAULT ''",
       'ALTER TABLE shop_kaps_listings ADD COLUMN commission_cents INT UNSIGNED NOT NULL DEFAULT 0',
@@ -830,6 +816,15 @@ async function initDB() {
         batch.flatMap(r => [r.weekday, r.course, r.meal, r.mealType, r.serviceTime, r.note])
       );
     }
+    for (let companyNo = 1; companyNo <= 10; companyNo++) {
+      const companyId = companyDataId(companyNo);
+      if (companyId === 2) continue;
+      await c.execute(
+        `INSERT IGNORE INTO meal_weekly_rules (company_id,weekday,course_code,meal,meal_type,service_time,note)
+         SELECT ?,weekday,course_code,meal,meal_type,service_time,note FROM meal_weekly_rules WHERE company_id=2`,
+        [companyId]
+      );
+    }
 
     // ── ANNO ACCADEMICO DEL REGISTRO VOTI ───────────────────────
     // I voti sono separati per anno di corso (1-5). Le righe già presenti
@@ -889,6 +884,7 @@ async function initDB() {
       CREATE TABLE IF NOT EXISTS calendar_events (
         id VARCHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
+        company_id INT NOT NULL DEFAULT 2,
         title VARCHAR(255) NOT NULL,
         event_date DATE NOT NULL,
         event_time VARCHAR(10),
@@ -927,7 +923,8 @@ async function auth(req, res, next) {
     // account eliminati o permessi revocati hanno effetto immediato.
     const c = await db();
     const [utenti] = await c.execute(
-      'SELECT id,username,full_name,military_rank,role,can_access_finance,can_access_2compagnia,is_admin,company_id,course_code FROM users WHERE id=?',
+      `SELECT u.id,u.username,u.full_name,u.military_rank,u.role,u.can_access_finance,u.can_access_2compagnia,u.is_admin,u.company_id,u.academy_year_no,u.academy_company_no,u.course_code,COALESCE(ca.modules_enabled,0) AS company_access_enabled
+       FROM users u LEFT JOIN company_access ca ON ca.company_no=u.academy_company_no WHERE u.id=?`,
       [req.user.id]
     );
     if (!utenti.length) return res.status(401).json({ error: 'Account non più disponibile' });
@@ -940,8 +937,11 @@ async function auth(req, res, next) {
       role: u.role || 'none',
       can_access_finance: !!Number(u.can_access_finance),
       can_access_2compagnia: !!Number(u.can_access_2compagnia),
+      company_access_enabled: !!Number(u.company_access_enabled),
       is_admin: !!Number(u.is_admin),
       company_id: Number(u.company_id || 2),
+      academy_year_no: Number(u.academy_year_no || 2),
+      academy_company_no: Number(u.academy_company_no || 7),
       course_code: u.course_code || ''
     });
     next();
@@ -970,8 +970,16 @@ async function requireAdmin(req, res, next) {
 }
 
 function requireCompagnia(req, res, next) {
-  if (req.user.is_admin || req.user.can_access_2compagnia) return next();
-  return res.status(403).json({ error: 'Accesso alla sezione 7 Compagnia non autorizzato' });
+  if (req.user.is_admin || req.user.can_access_2compagnia || req.user.company_access_enabled) return next();
+  return res.status(403).json({ error: 'Accesso ai moduli della tua compagnia non ancora abilitato' });
+}
+
+function companyDataId(companyNumber) {
+  // Conserva i dati storici della 7ª (ID 2) e assegna alla 2ª l'ID 12,
+  // evitando collisioni tra l'identificativo storico e la numerazione 1–10.
+  if (Number(companyNumber) === 7) return 2;
+  if (Number(companyNumber) === 2) return 12;
+  return Number(companyNumber);
 }
 
 function labelCorsoPasti(corso) {
@@ -1003,7 +1011,7 @@ async function preparaVociPasto(c, companyId, data, forecast = false) {
   const colonnaData = forecast ? 'forecast_date' : 'report_date';
   const [users] = await c.execute(
     `SELECT id,username,full_name,nome,cognome,military_rank,course_code
-     FROM users WHERE company_id=? AND can_access_2compagnia=1
+     FROM users WHERE company_id=?
        AND UPPER(TRIM(COALESCE(military_rank,'AU'))) IN ('AU','A.U.')
      ORDER BY cognome,nome,full_name,course_code`,
     [companyId]
@@ -1081,7 +1089,7 @@ async function preparaVociPasto(c, companyId, data, forecast = false) {
 async function salvaVociPasto(c, req, data, entries, forecast = false) {
   if (!Array.isArray(entries) || entries.length > 1000)
     throw Object.assign(new Error('Elenco pasti non valido'), { status: 400 });
-  const companyId = 2; // I rapportini appartengono alla 7ª Compagnia, ID storico
+  const companyId = Number(req.user.company_id);
   const allowed = new Set(pasti.PASTI);
   const typeAllowed = new Set(pasti.TIPI_PASTO);
   const table = forecast ? 'meal_forecast_entries' : 'meal_day_entries';
@@ -1118,12 +1126,12 @@ async function salvaVociPasto(c, req, data, entries, forecast = false) {
 async function impostaServitoPerTutti(c, req, data, forecast = false) {
   const table = forecast ? 'meal_forecast_entries' : 'meal_day_entries';
   const dateColumn = forecast ? 'forecast_date' : 'report_date';
-  const companyId = 2; // 7ª Compagnia, ID storico
+  const companyId = Number(req.user.company_id);
   await c.execute(
     `UPDATE ${table} e
      JOIN users u ON u.id=e.user_id AND u.company_id=e.company_id
      SET e.meal_type='servito',e.at_rest=0,e.updated_by=?,e.service_time=NULL,e.note=NULL
-     WHERE e.company_id=? AND e.${dateColumn}=? AND u.can_access_2compagnia=1
+     WHERE e.company_id=? AND e.${dateColumn}=?
        AND UPPER(TRIM(COALESCE(u.military_rank,'AU'))) IN ('AU','A.U.')`,
     [req.user.id, companyId, data]
   );
@@ -1160,7 +1168,7 @@ app.post('/api/setup', limitaTentativi('setup', 5, QUARTO_DORA), async (req, res
       return res.status(400).json({ error: 'La password deve avere almeno 12 caratteri e non superare 72 byte' });
     const hash = await bcrypt.hash(password, 12);
     await c.execute(
-      "INSERT INTO users (username,email,password_hash,full_name,is_admin,can_access_finance,can_access_2compagnia,role) VALUES (?,?,?,?,1,1,1,'none')",
+      "INSERT INTO users (username,email,password_hash,full_name,is_admin,can_access_finance,can_access_2compagnia,academy_year_no,academy_company_no,company_id,role) VALUES (?,?,?,?,1,1,1,2,7,2,'none')",
       [username, email, hash, full_name || username]
     );
     res.json({ ok: true, message: 'Amministratore creato con successo' });
@@ -1174,11 +1182,17 @@ app.post('/api/setup', limitaTentativi('setup', 5, QUARTO_DORA), async (req, res
 // cancellarli, quindi qualche iscrizione di troppo non fa danno.
 app.post('/api/auth/register', limitaTentativi('registrazione-ip', 40, QUARTO_DORA), async (req, res) => {
   const { username, email, password, nome, cognome } = req.body;
-  const companyId = 2; // identificativo storico della 7ª Compagnia
+  const academyYear = Number(req.body?.academy_year_no);
+  const academyCompany = Number(req.body?.academy_company_no);
+  const companyValida = academyYear === 1
+    ? Number.isInteger(academyCompany) && academyCompany >= 1 && academyCompany <= 5
+    : academyYear === 2 && Number.isInteger(academyCompany) && academyCompany >= 6 && academyCompany <= 10;
   if (!username || !email || !password)
     return res.status(400).json({ error: 'Username, email e password sono obbligatori' });
   if (!nome?.trim() || !cognome?.trim())
     return res.status(400).json({ error: 'Nome e cognome sono obbligatori' });
+  if (!companyValida)
+    return res.status(400).json({ error: 'Seleziona l’anno e una compagnia corrispondente' });
   if (password.length < 12)
     return res.status(400).json({ error: 'La password deve avere almeno 12 caratteri' });
   // bcrypt considera solo i primi 72 byte: oltre, la parte in più non conta
@@ -1195,8 +1209,8 @@ app.post('/api/auth/register', limitaTentativi('registrazione-ip', 40, QUARTO_DO
     const hash = await bcrypt.hash(password, 12);
     const full_name = `${nome.trim()} ${cognome.trim()}`;
     const [result] = await c.execute(
-      "INSERT INTO users (username,email,password_hash,full_name,nome,cognome,company_id,role) VALUES (?,?,?,?,?,?,?,'none')",
-      [username.trim(), email.trim().toLowerCase(), hash, full_name, nome.trim(), cognome.trim(), companyId]
+      "INSERT INTO users (username,email,password_hash,full_name,nome,cognome,company_id,academy_year_no,academy_company_no,role) VALUES (?,?,?,?,?,?,?,?,?,'none')",
+      [username.trim(), email.trim().toLowerCase(), hash, full_name, nome.trim(), cognome.trim(), companyDataId(academyCompany), academyYear, academyCompany]
     );
     // Iscrizione riuscita: non deve consumare il budget della rete condivisa
     scalaTentativo('registrazione-ip', req.ip);
@@ -1218,15 +1232,25 @@ app.post('/api/auth/login',
   limitaTentativi('login-utente', 10, QUARTO_DORA, chiaveUtente),
   limitaTentativi('login-ip', 120, QUARTO_DORA),
   async (req, res) => {
-  const { username, password } = req.body;
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!username || !password)
     return res.status(400).json({ error: 'Credenziali mancanti' });
   try {
     const c = await db();
-    const [rows] = await c.execute(
-      'SELECT * FROM users WHERE username=? OR email=?',
-      [username.trim(), username.trim().toLowerCase()]
-    );
+    let rows;
+    for (let tentativo = 0; tentativo < 2; tentativo++) {
+      try {
+        [rows] = await c.execute(
+          'SELECT u.*,COALESCE(ca.modules_enabled,0) AS company_access_enabled FROM users u LEFT JOIN company_access ca ON ca.company_no=u.academy_company_no WHERE u.username=? OR u.email=? LIMIT 1',
+          [username, username.toLowerCase()]
+        );
+        break;
+      } catch (e) {
+        if (tentativo || !eErroreDiConnessione(e)) throw e;
+        console.warn('[LOGIN] Connessione al database interrotta; riprovo la ricerca utente una volta.', e.code || e.message);
+      }
+    }
     if (!rows.length) return res.status(401).json({ error: 'Credenziali non valide' });
     const user = rows[0];
     const ok   = await bcrypt.compare(password, user.password_hash);
@@ -1238,8 +1262,11 @@ app.post('/api/auth/login',
       role: user.role || 'none',
       can_access_finance:     !!Number(user.can_access_finance),
       can_access_2compagnia:  !!Number(user.can_access_2compagnia),
+      company_access_enabled: !!Number(user.company_access_enabled),
       is_admin: !!Number(user.is_admin),
       company_id: Number(user.company_id || 2),
+      academy_year_no: Number(user.academy_year_no || 2),
+      academy_company_no: Number(user.academy_company_no || 7),
       course_code: user.course_code || ''
     };
     const token = jwt.sign(payload, CHIAVE_JWT, { expiresIn: '7d', algorithm: 'HS256' });
@@ -1249,7 +1276,7 @@ app.post('/api/auth/login',
     azzeraTentativi('login-utente', chiaveUtente(req));
     scalaTentativo('login-ip', req.ip);
     res.json({ token, user: payload });
-  } catch (e) { errServer(res, e); }
+  } catch (e) { errServer(res, e, 'login'); }
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -1412,7 +1439,8 @@ app.get('/api/auth/me', auth, async (req, res) => {
   try {
     const c = await db();
     const [rows] = await c.execute(
-      'SELECT id,username,email,full_name,nome,cognome,military_rank,platoon,academic_year,role,can_access_finance,can_access_2compagnia,is_admin,company_id,course_code FROM users WHERE id=?',
+      `SELECT u.id,u.username,u.email,u.full_name,u.nome,u.cognome,u.military_rank,u.platoon,u.academic_year,u.role,u.can_access_finance,u.can_access_2compagnia,u.is_admin,u.company_id,u.academy_year_no,u.academy_company_no,u.course_code,COALESCE(ca.modules_enabled,0) AS company_access_enabled
+       FROM users u LEFT JOIN company_access ca ON ca.company_no=u.academy_company_no WHERE u.id=?`,
       [req.user.id]
     );
     if (!rows.length) return res.status(404).json({ error: 'Utente non trovato' });
@@ -1430,8 +1458,11 @@ app.get('/api/auth/me', auth, async (req, res) => {
       role: u.role,
       can_access_finance:    u.can_access_finance,
       can_access_2compagnia: u.can_access_2compagnia,
+      company_access_enabled: !!Number(u.company_access_enabled),
       is_admin: u.is_admin,
       company_id: Number(u.company_id || 2),
+      academy_year_no: Number(u.academy_year_no || 2),
+      academy_company_no: Number(u.academy_company_no || 7),
       course_code: u.course_code || ''
     };
     const newToken = jwt.sign(payload, CHIAVE_JWT, { expiresIn: '7d', algorithm: 'HS256' });
@@ -1478,31 +1509,34 @@ const MAX_MESSAGGI = 50;
 // Le tabelle potabili sono elencate qui: il nome non arriva mai dall'esterno.
 const TABELLE_CON_TETTO = new Set(['comunicazioni_chat', 'announcements']);
 
-async function potaMessaggi(c, tabella) {
+async function potaMessaggi(c, tabella, companyId = null) {
   if (!TABELLE_CON_TETTO.has(tabella)) throw new Error('Tabella non potabile: ' + tabella);
-  const [[{ n }]] = await c.execute(`SELECT COUNT(*) AS n FROM \`${tabella}\``);
+  const where = companyId == null ? '' : ' WHERE company_id=?';
+  const params = companyId == null ? [] : [companyId];
+  const [[{ n }]] = await c.execute(`SELECT COUNT(*) AS n FROM \`${tabella}\`${where}`, params);
   if (n <= MAX_MESSAGGI) return 0;
   // Il numero nella LIMIT è una costante del codice, mai input utente.
   // La derivata `recenti` serve perché MySQL non accetta una sottoquery
   // sulla stessa tabella che sta cancellando.
   const [r] = await c.execute(`
     DELETE FROM \`${tabella}\`
-    WHERE id NOT IN (
+    WHERE ${companyId == null ? '' : 'company_id=? AND'} id NOT IN (
       SELECT id FROM (
         SELECT id FROM \`${tabella}\`
+        ${companyId == null ? '' : 'WHERE company_id=?'}
         ORDER BY created_at DESC, id DESC
         LIMIT ${MAX_MESSAGGI}
       ) AS recenti
     )
-  `);
+  `, companyId == null ? [] : [companyId, companyId]);
   return r.affectedRows;
 }
 
 // Il tetto non deve mai far fallire l'invio: se la potatura va storta si
 // logga e il messaggio resta comunque salvato.
-async function potaturaSicura(c, tabella) {
+async function potaturaSicura(c, tabella, companyId = null) {
   try {
-    await potaMessaggi(c, tabella);
+    await potaMessaggi(c, tabella, companyId);
   } catch (e) {
     console.warn(`   ${tabella}: potatura non riuscita:`, e.message);
   }
@@ -1563,11 +1597,12 @@ app.get('/api/comunicazioni/chat', auth, requireCompagnia, async (req, res) => {
                u.id AS author_id, u.username, u.full_name, u.military_rank, u.role, u.is_admin
         FROM comunicazioni_chat m
         JOIN users u ON m.user_id = u.id
+        WHERE m.company_id=?
         ORDER BY m.created_at DESC, m.id DESC
         LIMIT ${MAX_MESSAGGI}
       ) AS ultimi
       ORDER BY ultimi.created_at ASC, ultimi.id ASC
-    `);
+    `, [req.user.company_id]);
     res.json(rows);
   } catch(e) { errServer(res, e); }
 });
@@ -1581,9 +1616,9 @@ app.post('/api/comunicazioni/chat', auth, requireCompagnia, async (req, res) => 
     return res.status(400).json({ error: `Messaggio troppo lungo (massimo ${MAX_LUNGHEZZA_MESSAGGIO} caratteri)` });
   try {
     const c = await db();
-    await c.execute('INSERT INTO comunicazioni_chat (id,user_id,content) VALUES (?,?,?)',
-      [id, req.user.id, content.trim()]);
-    await potaturaSicura(c, 'comunicazioni_chat');
+    await c.execute('INSERT INTO comunicazioni_chat (id,user_id,company_id,content) VALUES (?,?,?,?)',
+      [id, req.user.id, req.user.company_id, content.trim()]);
+    await potaturaSicura(c, 'comunicazioni_chat', req.user.company_id);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -1591,11 +1626,11 @@ app.post('/api/comunicazioni/chat', auth, requireCompagnia, async (req, res) => 
 app.delete('/api/comunicazioni/chat/:id', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    const [rows] = await c.execute('SELECT user_id FROM comunicazioni_chat WHERE id=?', [req.params.id]);
+    const [rows] = await c.execute('SELECT user_id FROM comunicazioni_chat WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     if (!rows.length) return res.status(404).json({ error: 'Messaggio non trovato' });
     if (rows[0].user_id !== req.user.id && !req.user.is_admin)
       return res.status(403).json({ error: 'Non puoi eliminare questo messaggio' });
-    await c.execute('DELETE FROM comunicazioni_chat WHERE id=?', [req.params.id]);
+    await c.execute('DELETE FROM comunicazioni_chat WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -1609,8 +1644,9 @@ app.get('/api/comunicazioni/posts', auth, requireCompagnia, async (req, res) => 
              u.id AS author_id, u.username, u.full_name, u.military_rank, u.role, u.is_admin
       FROM comunicazioni_posts p
       JOIN users u ON p.user_id = u.id
+      WHERE p.company_id=?
       ORDER BY p.created_at DESC LIMIT 50
-    `);
+    `, [req.user.company_id]);
     res.json(rows);
   } catch(e) { errServer(res, e); }
 });
@@ -1619,8 +1655,8 @@ app.get('/api/comunicazioni/posts/:id/file', auth, requireCompagnia, async (req,
   try {
     const c = await db();
     const [rows] = await c.execute(
-      'SELECT file_name,file_data,file_type FROM comunicazioni_posts WHERE id=?',
-      [req.params.id]
+      'SELECT file_name,file_data,file_type FROM comunicazioni_posts WHERE id=? AND company_id=?',
+      [req.params.id, req.user.company_id]
     );
     if (!rows.length || !rows[0].file_data)
       return res.status(404).json({ error: 'File non trovato' });
@@ -1657,8 +1693,8 @@ app.post('/api/comunicazioni/posts', auth, requireCompagnia, async (req, res) =>
   try {
     const c = await db();
     await c.execute(
-      'INSERT INTO comunicazioni_posts (id,user_id,title,content,file_name,file_data,file_type) VALUES (?,?,?,?,?,?,?)',
-      [id, req.user.id, title || '', content || '', file_name || null, file_data || null, file_type || null]
+      'INSERT INTO comunicazioni_posts (id,user_id,company_id,title,content,file_name,file_data,file_type) VALUES (?,?,?,?,?,?,?,?)',
+      [id, req.user.id, req.user.company_id, title || '', content || '', file_name || null, file_data || null, file_type || null]
     );
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
@@ -1667,11 +1703,11 @@ app.post('/api/comunicazioni/posts', auth, requireCompagnia, async (req, res) =>
 app.delete('/api/comunicazioni/posts/:id', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    const [rows] = await c.execute('SELECT user_id FROM comunicazioni_posts WHERE id=?', [req.params.id]);
+    const [rows] = await c.execute('SELECT user_id FROM comunicazioni_posts WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     if (!rows.length) return res.status(404).json({ error: 'Comunicato non trovato' });
     if (rows[0].user_id !== req.user.id && !req.user.is_admin)
       return res.status(403).json({ error: 'Non puoi eliminare questo comunicato' });
-    await c.execute('DELETE FROM comunicazioni_posts WHERE id=?', [req.params.id]);
+    await c.execute('DELETE FROM comunicazioni_posts WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -1925,8 +1961,9 @@ app.get('/api/lists', auth, requireCompagnia, async (req, res) => {
           WHERE s.list_id = l.id
         ) AS signup_count
       FROM lists l
+      WHERE l.company_id=?
       ORDER BY l.list_date DESC, l.created_at DESC
-    `);
+    `, [req.user.company_id]);
     res.json(lists);
   } catch(e) { errServer(res, e); }
 });
@@ -1950,8 +1987,8 @@ app.post('/api/lists', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
     await c.execute(
-      'INSERT INTO lists (id,list_type,list_date,notes,created_by,custom_name,custom_fields_json) VALUES (?,?,?,?,?,?,?)',
-      [id, list_type, list_date, notes || '', req.user.id, customNameDb, fieldsJson]
+      'INSERT INTO lists (id,company_id,list_type,list_date,notes,created_by,custom_name,custom_fields_json) VALUES (?,?,?,?,?,?,?,?)',
+      [id, req.user.company_id, list_type, list_date, notes || '', req.user.id, customNameDb, fieldsJson]
     );
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
@@ -1960,8 +1997,8 @@ app.post('/api/lists', auth, requireCompagnia, async (req, res) => {
 app.delete('/api/lists/:id', auth, requireAdmin, async (req, res) => {
   try {
     const c = await db();
-    await c.execute('DELETE FROM list_signups WHERE list_id=?', [req.params.id]);
-    await c.execute('DELETE FROM lists WHERE id=?', [req.params.id]);
+    await c.execute('DELETE FROM list_signups WHERE list_id=? AND EXISTS (SELECT id FROM lists WHERE id=? AND company_id=?)', [req.params.id, req.params.id, req.user.company_id]);
+    await c.execute('DELETE FROM lists WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -1969,7 +2006,7 @@ app.delete('/api/lists/:id', auth, requireAdmin, async (req, res) => {
 app.get('/api/lists/:id', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    const [lists] = await c.execute('SELECT * FROM lists WHERE id=?', [req.params.id]);
+    const [lists] = await c.execute('SELECT * FROM lists WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     if (!lists.length) return res.status(404).json({ error: 'Lista non trovata' });
     const [signups] = await c.execute(`
       SELECT s.*, u.username, u.full_name, u.nome, u.cognome, u.military_rank
@@ -1995,8 +2032,8 @@ app.post('/api/lists/:id/signup', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
     const [lists] = await c.execute(
-      'SELECT list_type, custom_fields_json FROM lists WHERE id=?',
-      [req.params.id]
+      'SELECT list_type, custom_fields_json FROM lists WHERE id=? AND company_id=?',
+      [req.params.id, req.user.company_id]
     );
     if (!lists.length) return res.status(404).json({ error: 'Lista non trovata' });
     const list = lists[0];
@@ -2035,7 +2072,8 @@ app.post('/api/lists/:id/signup', auth, requireCompagnia, async (req, res) => {
 app.delete('/api/lists/:id/signup', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    await c.execute('DELETE FROM list_signups WHERE list_id=? AND user_id=?', [req.params.id, req.user.id]);
+    await c.execute('DELETE FROM list_signups WHERE list_id=? AND user_id=? AND EXISTS (SELECT id FROM lists WHERE id=? AND company_id=?)',
+      [req.params.id, req.user.id, req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -2043,6 +2081,8 @@ app.delete('/api/lists/:id/signup', auth, requireCompagnia, async (req, res) => 
 app.delete('/api/lists/:listId/signup/:userId', auth, requireAdmin, async (req, res) => {
   try {
     const c = await db();
+    const [liste] = await c.execute('SELECT id FROM lists WHERE id=? AND company_id=?', [req.params.listId, req.user.company_id]);
+    if (!liste.length) return res.status(404).json({ error: 'Lista non trovata' });
     await c.execute('DELETE FROM list_signups WHERE list_id=? AND user_id=?', [req.params.listId, req.params.userId]);
     // Rimuove anche i parenti parlatorio
     await c.execute('DELETE FROM list_relatives WHERE list_id=? AND user_id=?', [req.params.listId, req.params.userId]);
@@ -2056,14 +2096,14 @@ app.delete('/api/lists/:listId/signup/:userId', auth, requireAdmin, async (req, 
 app.get('/api/lists/:id/excel', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    const [lists] = await c.execute('SELECT id,list_type,list_date FROM lists WHERE id=?', [req.params.id]);
+    const [lists] = await c.execute('SELECT id,list_type,list_date FROM lists WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     if (!lists.length) return res.status(404).json({ error: 'Lista non trovata' });
     const richiesta = lists[0];
     if (!excelLU.eLiberaUscita(richiesta.list_type))
       return res.status(400).json({ error: 'Questa lista non ha un modulo Excel dedicato' });
 
     const persone = await excelLU.raccogliPersoneGiornata(
-      (sql, params) => c.execute(sql, params), richiesta);
+      (sql, params) => c.execute(sql, params), richiesta, Number(req.user.company_id));
     if (!persone.length)
       return res.status(400).json({ error: 'Nessun iscritto per questa giornata' });
 
@@ -2082,6 +2122,8 @@ app.post('/api/lists/:id/relatives', auth, requireCompagnia, async (req, res) =>
   if (!relative_name?.trim()) return res.status(400).json({ error: 'Nome parente obbligatorio' });
   try {
     const c = await db();
+    const [lists] = await c.execute('SELECT id FROM lists WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
+    if (!lists.length) return res.status(404).json({ error: 'Lista non trovata' });
     await c.execute(
       'INSERT INTO list_relatives (id,list_id,user_id,relative_name,relative_relation,relative_id_card) VALUES (?,?,?,?,?,?)',
       [id, req.params.id, req.user.id, relative_name.trim(), relative_relation || null, relative_id_card || null]
@@ -2093,7 +2135,8 @@ app.post('/api/lists/:id/relatives', auth, requireCompagnia, async (req, res) =>
 app.delete('/api/lists/:id/relatives/:relId', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    await c.execute('DELETE FROM list_relatives WHERE id=? AND user_id=?', [req.params.relId, req.user.id]);
+    await c.execute('DELETE FROM list_relatives WHERE id=? AND user_id=? AND list_id=? AND EXISTS (SELECT id FROM lists WHERE id=? AND company_id=?)',
+      [req.params.relId, req.user.id, req.params.id, req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e) { errServer(res, e); }
 });
@@ -2106,10 +2149,11 @@ app.get('/api/calendar', auth, requireCompagnia, async (req, res) => {
     let query = `
       SELECT e.*, u.full_name, u.cognome, u.username, u.military_rank
       FROM calendar_events e JOIN users u ON e.user_id = u.id
+      WHERE e.company_id=?
     `;
-    const params = [];
+    const params = [req.user.company_id];
     if(month && year){
-      query += ' WHERE MONTH(e.event_date)=? AND YEAR(e.event_date)=?';
+      query += ' AND MONTH(e.event_date)=? AND YEAR(e.event_date)=?';
       params.push(parseInt(month), parseInt(year));
     }
     query += ' ORDER BY e.event_date ASC, e.event_time ASC';
@@ -2123,49 +2167,6 @@ function dataRapporto(req) {
   if (!pasti.dataISOValida(value)) throw Object.assign(new Error('Data non valida'), { status: 400 });
   return value;
 }
-
-app.get('/api/rapportini-pasti/crediti', auth, requireCompagnia, async (req, res) => {
-  try {
-    const c = await db();
-    const [rows] = await c.execute('SELECT meal_export_credits FROM users WHERE id=?', [req.user.id]);
-    if (!rows.length) return res.status(404).json({ error: 'Utente non trovato' });
-    const paymentsReady = !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && process.env.APP_URL);
-    res.json({ credits: Number(rows[0].meal_export_credits || 0), paymentsReady });
-  } catch (e) { errServer(res, e); }
-});
-
-app.post('/api/rapportini-pasti/crediti/acquista', auth, requireCompagnia, async (req, res) => {
-  const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const webhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-  const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (!stripeSecret || !webhookSecret || !appUrl)
-    return res.status(503).json({ error: 'Acquisto crediti non ancora configurato' });
-  try {
-    const form = new URLSearchParams();
-    form.set('mode', 'payment');
-    form.set('line_items[0][price_data][currency]', 'eur');
-    form.set('line_items[0][price_data][unit_amount]', '100');
-    form.set('line_items[0][price_data][product_data][name]', 'Pacchetto Rapportini pasti · 3 esportazioni');
-    form.set('line_items[0][quantity]', '1');
-    form.set('client_reference_id', String(req.user.id));
-    form.set('metadata[purpose]', 'meal_pasti_credit_pack');
-    form.set('metadata[user_id]', String(req.user.id));
-    form.set('metadata[credits]', '3');
-    form.set('success_url', `${appUrl}/?pagamento=successo&session_id={CHECKOUT_SESSION_ID}`);
-    form.set('cancel_url', `${appUrl}/?pagamento=annullato`);
-    const response = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form
-    });
-    const session = await response.json();
-    if (!response.ok || !session.url) {
-      console.error('[STRIPE CHECKOUT]', session.error?.message || `HTTP ${response.status}`);
-      return res.status(502).json({ error: 'Non è stato possibile avviare il pagamento. Riprova più tardi.' });
-    }
-    res.json({ url: session.url });
-  } catch (e) { errServer(res, e); }
-});
 
 app.post('/api/supporto/offri-caffe', auth, async (req, res) => {
   const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
@@ -2203,37 +2204,8 @@ app.post('/api/supporto/offri-caffe', auth, async (req, res) => {
   } catch (e) { errServer(res, e); }
 });
 
-app.get('/api/rapportini-pasti/crediti/conferma', auth, requireCompagnia, async (req, res) => {
-  const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const sessionId = String(req.query.session_id || '');
-  if (!stripeSecret) return res.status(503).json({ error: 'Pagamenti non configurati' });
-  if (!/^cs_(?:test|live)_[A-Za-z0-9_]+$/.test(sessionId))
-    return res.status(400).json({ error: 'Riferimento pagamento non valido' });
-  try {
-    const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
-      headers: { Authorization: `Bearer ${stripeSecret}` }
-    });
-    const session = await response.json();
-    if (!response.ok) return res.status(502).json({ error: 'Verifica del pagamento non riuscita' });
-    if (Number(session.metadata?.user_id) !== Number(req.user.id))
-      return res.status(403).json({ error: 'Pagamento associato a un altro account' });
-    if (session.payment_status !== 'paid') return res.json({ pending: true });
-    await accreditaCreditiStripe(session);
-    const c = await db();
-    const [rows] = await c.execute('SELECT meal_export_credits FROM users WHERE id=?', [req.user.id]);
-    res.json({ credits: Number(rows[0]?.meal_export_credits || 0) });
-  } catch (e) { errServer(res, e); }
-});
-
 // ── SHOP KAPS ─────────────────────────────────────────────────
 const SHOP_CATEGORIES = new Set(['abbigliamento','elettronica','libri','sport','altro']);
-function shopCommissionPercent() {
-  const raw = String(process.env.SHOP_COMMISSION_PERCENT ?? '15').trim();
-  const percent = Number(raw);
-  if (!Number.isFinite(percent) || percent < 0 || percent > 50)
-    throw Object.assign(new Error('Configurazione SHOP_COMMISSION_PERCENT non valida (usa un valore tra 0 e 50)'), { status: 503 });
-  return percent;
-}
 function datiAnnuncioShop(body) {
   const name = String(body?.name || '').trim();
   const description = String(body?.description || '').trim();
@@ -2244,28 +2216,12 @@ function datiAnnuncioShop(body) {
   if (!name || name.length > 120) throw Object.assign(new Error('Inserisci un nome articolo (massimo 120 caratteri)'), { status: 400 });
   if (!SHOP_CATEGORIES.has(category)) throw Object.assign(new Error('Categoria non valida'), { status: 400 });
   if (description.length > 800) throw Object.assign(new Error('La descrizione può contenere al massimo 800 caratteri'), { status: 400 });
-  const descrizioneCompatta = description.toLowerCase().replace(/[^a-z0-9@.+]/g, '');
-  const contieneEmail = description.includes('@');
-  const contieneLink = /(?:https?:\/\/|www\.)/i.test(description) || /\.[a-z]{2,}(?:\b|$)/i.test(description);
-  const piattaformeContatto = ['whatsapp', 'telegram', 'instagram', 'facebook', 'snapchat', 'tiktok', 'signal'];
-  const citaPiattaforma = piattaformeContatto.some(nome => descrizioneCompatta.includes(nome));
-  const contieneTelefono = description.split('').filter(carattere => carattere >= '0' && carattere <= '9').length >= 7;
-  if (contieneEmail || contieneLink || citaPiattaforma || contieneTelefono)
-    throw Object.assign(new Error('Per evitare vendite fuori dallo Shop, non inserire numeri, email, link o profili social nella descrizione. I contatti si sbloccano dopo l’acquisto.'), { status: 400 });
-  if (!Number.isFinite(price) || priceCents < 50 || priceCents > 1000000)
-    throw Object.assign(new Error('Il prezzo deve essere compreso tra 0,50 € e 10.000 €'), { status: 400 });
-  if (!/^\+?[0-9 ()-]{6,25}$/.test(phone) || phone.replace(/\D/g, '').length < 6)
-    throw Object.assign(new Error('Inserisci un numero di telefono valido'), { status: 400 });
+  if (!Number.isFinite(price) || priceCents < 0 || priceCents > 1000000)
+    throw Object.assign(new Error('Il prezzo deve essere compreso tra 0 € e 10.000 €'), { status: 400 });
+  if (phone.length < 3 || phone.length > 120)
+    throw Object.assign(new Error('Inserisci un recapito valido (telefono, email o altro contatto)'), { status: 400 });
   return { name, category, description, phone, priceCents };
 }
-
-app.get('/api/shop-kaps/config', auth, (req, res) => {
-  try { res.json({
-    commission_percent: shopCommissionPercent(),
-    payments_ready: !!(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && process.env.APP_URL)
-  }); }
-  catch (e) { res.status(e.status || 503).json({ error: e.message }); }
-});
 
 app.get('/api/shop-kaps/listings', auth, async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 120);
@@ -2278,18 +2234,13 @@ app.get('/api/shop-kaps/listings', auth, async (req, res) => {
     if (SHOP_CATEGORIES.has(category)) { where += ' AND l.category=?'; params.push(category); }
     const [rows] = await c.execute(
       `SELECT l.id,l.item_name,l.category,l.description,l.price_cents,l.status,l.created_at,l.purchased_at,
-      IF(l.seller_id=?,l.commission_percent,NULL) AS commission_percent,
-       IF(l.seller_id=?,l.commission_cents,NULL) AS commission_cents,
-       IF(l.seller_id=?,l.seller_net_cents,NULL) AS seller_net_cents,
-       IF(l.seller_id=?,l.seller_paid_at,NULL) AS seller_paid_at,
-       IF(l.seller_id=?,l.seller_phone,NULL) AS seller_phone,
-       (l.seller_id=?) AS mine,(l.buyer_id=?) AS purchased_by_me,
-       (l.pending_session_id IS NOT NULL AND l.seller_id=?) AS pending
-       FROM shop_kaps_listings l WHERE ${where}
+      l.seller_phone,u.full_name AS seller_name,
+       (l.seller_id=?) AS mine
+       FROM shop_kaps_listings l JOIN users u ON u.id=l.seller_id WHERE ${where}
        ORDER BY CASE WHEN l.status='available' THEN 0 ELSE 1 END,l.created_at DESC`,
-      [req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, ...params]
+      [req.user.id, ...params]
     );
-    res.json(rows.map(row => ({ ...row, mine: !!Number(row.mine), purchased_by_me: !!Number(row.purchased_by_me), pending: !!Number(row.pending) })));
+    res.json(rows.map(row => ({ ...row, mine: !!Number(row.mine) })));
   } catch (e) { errServer(res, e); }
 });
 
@@ -2312,12 +2263,11 @@ app.put('/api/shop-kaps/listings/:id', auth, async (req, res) => {
     const connection = await c.getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute('SELECT seller_id,status,pending_session_id FROM shop_kaps_listings WHERE id=? FOR UPDATE', [req.params.id]);
+      const [rows] = await connection.execute('SELECT seller_id,status FROM shop_kaps_listings WHERE id=? FOR UPDATE', [req.params.id]);
       const listing = rows[0];
       if (!listing) { await connection.rollback(); return res.status(404).json({ error: 'Annuncio non trovato' }); }
       if (Number(listing.seller_id) !== Number(req.user.id)) { await connection.rollback(); return res.status(403).json({ error: 'Puoi modificare solo i tuoi annunci' }); }
       if (listing.status !== 'available') { await connection.rollback(); return res.status(409).json({ error: 'Un annuncio venduto non si può modificare' }); }
-      if (listing.pending_session_id) { await connection.rollback(); return res.status(409).json({ error: 'C’è un pagamento in corso per questo articolo. Riprova dopo la conferma o la scadenza del pagamento.' }); }
       await connection.execute(
         'UPDATE shop_kaps_listings SET item_name=?,category=?,description=?,price_cents=?,seller_phone=? WHERE id=? AND seller_id=? AND status=\'available\'',
         [item.name, item.category, item.description, item.priceCents, item.phone, req.params.id, req.user.id]
@@ -2329,184 +2279,35 @@ app.put('/api/shop-kaps/listings/:id', auth, async (req, res) => {
   } catch (e) { if (e.status) return res.status(e.status).json({ error: e.message }); errServer(res, e); }
 });
 
+app.post('/api/shop-kaps/listings/:id/sold', auth, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'Annuncio non valido' });
+  try {
+    const c = await db();
+    const [result] = await c.execute(
+      "UPDATE shop_kaps_listings SET status='purchased',purchased_at=CURRENT_TIMESTAMP WHERE id=? AND seller_id=? AND status='available'",
+      [id, req.user.id]
+    );
+    if (!result.affectedRows) return res.status(409).json({ error: 'Annuncio non trovato, non tuo o già venduto' });
+    res.json({ ok: true });
+  } catch (e) { errServer(res, e); }
+});
+
 app.delete('/api/shop-kaps/listings/:id', auth, async (req, res) => {
   try {
     const c = await db();
     const connection = await c.getConnection();
     try {
       await connection.beginTransaction();
-      const [rows] = await connection.execute('SELECT seller_id,status,pending_session_id FROM shop_kaps_listings WHERE id=? FOR UPDATE', [req.params.id]);
+      const [rows] = await connection.execute('SELECT seller_id,status FROM shop_kaps_listings WHERE id=? FOR UPDATE', [req.params.id]);
       const listing = rows[0];
       if (!listing) { await connection.rollback(); return res.status(404).json({ error: 'Annuncio non trovato' }); }
       if (Number(listing.seller_id) !== Number(req.user.id)) { await connection.rollback(); return res.status(403).json({ error: 'Puoi eliminare solo i tuoi annunci' }); }
       if (listing.status !== 'available') { await connection.rollback(); return res.status(409).json({ error: 'Un annuncio venduto non si può eliminare' }); }
-      if (listing.pending_session_id) { await connection.rollback(); return res.status(409).json({ error: 'C’è un pagamento in corso per questo articolo. Riprova dopo la conferma o la scadenza del pagamento.' }); }
       await connection.execute('DELETE FROM shop_kaps_listings WHERE id=? AND seller_id=? AND status=\'available\'', [req.params.id, req.user.id]);
       await connection.commit();
     } catch (e) { try { await connection.rollback(); } catch {} throw e; }
     finally { connection.release(); }
-    res.json({ ok: true });
-  } catch (e) { errServer(res, e); }
-});
-
-app.post('/api/shop-kaps/listings/:id/checkout', auth, async (req, res) => {
-  const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const webhookSecret = String(process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-  const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  const id = Number(req.params.id);
-  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'Articolo non valido' });
-  if (!stripeSecret || !webhookSecret || !appUrl) return res.status(503).json({ error: 'Pagamenti Stripe e webhook non ancora configurati' });
-  const c = await db();
-  const connection = await c.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [rows] = await connection.execute('SELECT * FROM shop_kaps_listings WHERE id=? FOR UPDATE', [id]);
-    const listing = rows[0];
-    if (!listing || listing.status !== 'available') {
-      await connection.rollback();
-      return res.status(409).json({ error: 'Questo articolo è già stato comprato' });
-    }
-    if (Number(listing.seller_id) === Number(req.user.id)) {
-      await connection.rollback();
-      return res.status(403).json({ error: 'Non puoi comprare un tuo articolo' });
-    }
-    if (listing.pending_session_id) {
-      await connection.rollback();
-      return res.status(409).json({ error: 'È già in corso un pagamento per questo articolo. Riprova dopo la conferma o la scadenza.' });
-    }
-    const percent = shopCommissionPercent();
-    const commissionCents = Math.round(Number(listing.price_cents) * percent / 100);
-    const sellerNetCents = Number(listing.price_cents) - commissionCents;
-    const form = new URLSearchParams();
-    form.set('mode', 'payment');
-    form.set('line_items[0][price_data][currency]', 'eur');
-    form.set('line_items[0][price_data][unit_amount]', String(listing.price_cents));
-    form.set('line_items[0][price_data][product_data][name]', listing.item_name);
-    form.set('line_items[0][quantity]', '1');
-    form.set('client_reference_id', String(req.user.id));
-    form.set('metadata[purpose]', 'shop_kaps_listing');
-    form.set('metadata[listing_id]', String(id));
-    form.set('metadata[buyer_id]', String(req.user.id));
-    form.set('metadata[commission_percent]', String(percent));
-    form.set('metadata[commission_cents]', String(commissionCents));
-    form.set('metadata[seller_net_cents]', String(sellerNetCents));
-    const integrationSuffix = Array.from(crypto.randomBytes(8), byte => String.fromCharCode(97 + byte % 26)).join('');
-    form.set('integration_identifier', `shop_kaps_${integrationSuffix}`);
-    form.set('success_url', `${appUrl}/?sezione=shop-kaps&acquisto=verifica&session_id={CHECKOUT_SESSION_ID}`);
-    form.set('cancel_url', `${appUrl}/?sezione=shop-kaps&acquisto=annullato&listing_id=${id}`);
-    const response = await fetch('https://api.stripe.com/v1/checkout/sessions', {
-      method: 'POST', headers: { Authorization: `Bearer ${stripeSecret}`, 'Content-Type': 'application/x-www-form-urlencoded', 'Stripe-Version': '2026-09-30.endive' }, body: form
-    });
-    const session = await response.json();
-    if (!response.ok || !session.url || !session.id) {
-      await connection.rollback();
-      console.error('[SHOP STRIPE CHECKOUT]', session.error?.message || `HTTP ${response.status}`);
-      return res.status(502).json({ error: 'Non è stato possibile avviare il pagamento. Riprova più tardi.' });
-    }
-    await connection.execute(
-      'UPDATE shop_kaps_listings SET pending_buyer_id=?,pending_session_id=?,pending_until=DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 24 HOUR),pending_commission_percent=?,pending_commission_cents=?,pending_seller_net_cents=? WHERE id=?',
-      [req.user.id, session.id, percent, commissionCents, sellerNetCents, id]
-    );
-    await connection.commit();
-    res.json({ url: session.url });
-  } catch (e) {
-    try { await connection.rollback(); } catch {}
-    if (e.status) return res.status(e.status).json({ error: e.message });
-    errServer(res, e);
-  } finally { connection.release(); }
-});
-
-app.get('/api/shop-kaps/purchases/confirm', auth, async (req, res) => {
-  const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const sessionId = String(req.query.session_id || '');
-  if (!stripeSecret || !/^cs_(?:test|live)_[A-Za-z0-9_]+$/.test(sessionId))
-    return res.status(400).json({ error: 'Riferimento pagamento non valido' });
-  try {
-    const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
-      headers: { Authorization: `Bearer ${stripeSecret}` }
-    });
-    const session = await response.json();
-    if (!response.ok) return res.status(502).json({ error: 'Verifica del pagamento non riuscita' });
-    if (session.metadata?.purpose !== 'shop_kaps_listing' || Number(session.metadata?.buyer_id) !== Number(req.user.id))
-      return res.status(403).json({ error: 'Pagamento associato a un altro account' });
-    if (session.payment_status === 'paid') await accreditaAcquistoShop(session);
-    res.json({ pending: session.payment_status !== 'paid' });
-  } catch (e) { errServer(res, e); }
-});
-
-app.post('/api/shop-kaps/purchases/cancel', auth, async (req, res) => {
-  const stripeSecret = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const listingId = Number(req.body?.listing_id);
-  if (!stripeSecret || !Number.isSafeInteger(listingId) || listingId < 1)
-    return res.status(400).json({ error: 'Richiesta di annullamento non valida' });
-  try {
-    const c = await db();
-    const [rows] = await c.execute(
-      "SELECT pending_session_id FROM shop_kaps_listings WHERE id=? AND pending_buyer_id=? AND status='available'",
-      [listingId, req.user.id]
-    );
-    const sessionId = rows[0]?.pending_session_id;
-    if (!sessionId) return res.json({ ok: true });
-    const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
-      headers: { Authorization: `Bearer ${stripeSecret}` }
-    });
-    const session = await response.json();
-    if (!response.ok) return res.status(502).json({ error: 'Impossibile verificare lo stato del pagamento' });
-    if (session.payment_status === 'paid') {
-      await accreditaAcquistoShop(session);
-      return res.json({ purchased: true });
-    }
-    if (session.status === 'open') {
-      const expire = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}/expire`, {
-        method: 'POST', headers: { Authorization: `Bearer ${stripeSecret}` }
-      });
-      if (!expire.ok) return res.status(409).json({ error: 'Il pagamento è già in elaborazione e va verificato prima di modificare l’annuncio' });
-    } else if (session.status !== 'expired') {
-      return res.status(409).json({ error: 'Il pagamento è in elaborazione; l’annuncio non è ancora modificabile' });
-    }
-    await c.execute(
-      "UPDATE shop_kaps_listings SET pending_buyer_id=NULL,pending_session_id=NULL,pending_until=NULL,pending_commission_percent=NULL,pending_commission_cents=NULL,pending_seller_net_cents=NULL WHERE id=? AND pending_session_id=? AND status='available'",
-      [listingId, sessionId]
-    );
-    res.json({ ok: true });
-  } catch (e) { errServer(res, e); }
-});
-
-app.get('/api/shop-kaps/purchases/:id/phone', auth, async (req, res) => {
-  try {
-    const c = await db();
-    const [rows] = await c.execute(
-      "SELECT seller_phone FROM shop_kaps_listings WHERE id=? AND status='purchased' AND buyer_id=?",
-      [Number(req.params.id), req.user.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Numero disponibile solo dopo un acquisto completato' });
-    res.json({ phone: rows[0].seller_phone });
-  } catch (e) { errServer(res, e); }
-});
-
-app.get('/api/shop-kaps/admin/settlements', auth, async (req, res) => {
-  if (!req.user.is_admin) return res.status(403).json({ error: 'Accesso riservato agli amministratori' });
-  try {
-    const c = await db();
-    const [rows] = await c.execute(
-      `SELECT l.id,l.item_name,l.price_cents,l.commission_percent,l.commission_cents,l.seller_net_cents,l.seller_phone,l.purchased_at,
-       u.full_name AS seller_name,u.email AS seller_email
-       FROM shop_kaps_listings l JOIN users u ON u.id=l.seller_id
-       WHERE l.status='purchased' AND l.seller_paid_at IS NULL ORDER BY l.purchased_at ASC`
-    );
-    res.json(rows);
-  } catch (e) { errServer(res, e); }
-});
-
-app.post('/api/shop-kaps/admin/settlements/:id/paid', auth, async (req, res) => {
-  if (!req.user.is_admin) return res.status(403).json({ error: 'Accesso riservato agli amministratori' });
-  try {
-    const c = await db();
-    const [result] = await c.execute(
-      "UPDATE shop_kaps_listings SET seller_paid_at=CURRENT_TIMESTAMP,seller_paid_by=? WHERE id=? AND status='purchased' AND seller_paid_at IS NULL",
-      [req.user.id, req.params.id]
-    );
-    if (!result.affectedRows) return res.status(409).json({ error: 'Saldo non trovato o già segnato come consegnato' });
     res.json({ ok: true });
   } catch (e) { errServer(res, e); }
 });
@@ -2516,10 +2317,10 @@ app.get('/api/rapportini-pasti', auth, requireCompagnia, async (req, res) => {
     const date = dataRapporto(req);
     const c = await db();
     if (req.query.reset === '1' && req.user.is_admin) {
-      await resetEccezioniPastoAllaRiapertura(c, 2, date);
-      await resetEccezioniPastoAllaRiapertura(c, 2, date, true);
+      await resetEccezioniPastoAllaRiapertura(c, req.user.company_id, date);
+      await resetEccezioniPastoAllaRiapertura(c, req.user.company_id, date, true);
     }
-    res.json(await preparaVociPasto(c, 2, date));
+    res.json(await preparaVociPasto(c, req.user.company_id, date));
   } catch (e) {
     if (e.status) return res.status(e.status).json({ error: e.message });
     errServer(res, e);
@@ -2530,7 +2331,7 @@ app.put('/api/rapportini-pasti', auth, requireCompagnia, requireAdmin, async (re
   try {
     const date = dataRapporto(req);
     const c = await db();
-    await preparaVociPasto(c, 2, date);
+    await preparaVociPasto(c, req.user.company_id, date);
     const risultato = req.body.allServito
       ? await impostaServitoPerTutti(c, req, date)
       : await salvaVociPasto(c, req, date, req.body.entries);
@@ -2546,8 +2347,8 @@ app.get('/api/rapportini-pasti/previsionale', auth, requireCompagnia, async (req
     const date = pasti.giornoSuccessivo(dataRapporto(req));
     const c = await db();
     if (req.query.reset === '1' && req.user.is_admin)
-      await resetEccezioniPastoAllaRiapertura(c, 2, date, true);
-    res.json(await preparaVociPasto(c, 2, date, true));
+      await resetEccezioniPastoAllaRiapertura(c, req.user.company_id, date, true);
+    res.json(await preparaVociPasto(c, req.user.company_id, date, true));
   } catch (e) {
     if (e.status) return res.status(e.status).json({ error: e.message });
     errServer(res, e);
@@ -2559,7 +2360,7 @@ app.put('/api/rapportini-pasti/previsionale', auth, requireCompagnia, requireAdm
     const date = req.body?.forecastDate;
     if (!pasti.dataISOValida(date)) throw Object.assign(new Error('Data previsionale non valida'), { status: 400 });
     const c = await db();
-    await preparaVociPasto(c, 2, date, true);
+    await preparaVociPasto(c, req.user.company_id, date, true);
     const risultato = req.body.allServito
       ? await impostaServitoPerTutti(c, req, date, true)
       : await salvaVociPasto(c, req, date, req.body.entries, true);
@@ -2574,19 +2375,11 @@ app.get('/api/rapportini-pasti/export', auth, requireCompagnia, async (req, res)
   try {
     const date = dataRapporto(req);
     const nextDate = pasti.giornoSuccessivo(date);
-    const companyId = 2; // 7ª Compagnia, ID storico
+    const companyId = Number(req.user.company_id);
     const c = await db();
     const day = await preparaVociPasto(c, companyId, date);
     const forecast = await preparaVociPasto(c, companyId, nextDate, true);
     const file = await excelPasti.compilaRapportino({ date, students: day.students, forecast: forecast.students });
-    const [debit] = await c.execute(
-      'UPDATE users SET meal_export_credits=meal_export_credits-1 WHERE id=? AND meal_export_credits>0',
-      [req.user.id]
-    );
-    if (!debit.affectedRows)
-      return res.status(402).json({ error: 'Non hai crediti sufficienti. Acquista il pacchetto da 1 € per 3 esportazioni.' });
-    const [balance] = await c.execute('SELECT meal_export_credits FROM users WHERE id=?', [req.user.id]);
-    res.setHeader('X-Meal-Report-Credits', String(Number(balance[0]?.meal_export_credits || 0)));
     const filename = `RAPPORTINO_PASTI_${date}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -2603,8 +2396,8 @@ app.post('/api/calendar', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
     await c.execute(
-      'INSERT INTO calendar_events (id,user_id,title,event_date,event_time,description,color) VALUES (?,?,?,?,?,?,?)',
-      [id, req.user.id, title.trim(), event_date, event_time||null, description||null, color||'gold']
+      'INSERT INTO calendar_events (id,user_id,company_id,title,event_date,event_time,description,color) VALUES (?,?,?,?,?,?,?,?)',
+      [id, req.user.id, req.user.company_id, title.trim(), event_date, event_time||null, description||null, color||'gold']
     );
     res.json({ ok: true });
   } catch(e){ errServer(res, e); }
@@ -2613,23 +2406,75 @@ app.post('/api/calendar', auth, requireCompagnia, async (req, res) => {
 app.delete('/api/calendar/:id', auth, requireCompagnia, async (req, res) => {
   try {
     const c = await db();
-    const [rows] = await c.execute('SELECT user_id FROM calendar_events WHERE id=?', [req.params.id]);
+    const [rows] = await c.execute('SELECT user_id FROM calendar_events WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     if(!rows.length) return res.status(404).json({ error: 'Evento non trovato' });
     if(rows[0].user_id !== req.user.id && !req.user.is_admin)
       return res.status(403).json({ error: 'Non puoi eliminare questo evento' });
-    await c.execute('DELETE FROM calendar_events WHERE id=?', [req.params.id]);
+    await c.execute('DELETE FROM calendar_events WHERE id=? AND company_id=?', [req.params.id, req.user.company_id]);
     res.json({ ok: true });
   } catch(e){ errServer(res, e); }
 });
 
 // ── ADMIN ─────────────────────────────────────────────────────
+app.get('/api/admin/company-access', auth, requireAdmin, async (req, res) => {
+  try {
+    const c = await db();
+    const [rows] = await c.execute('SELECT company_no,modules_enabled,updated_at FROM company_access ORDER BY company_no');
+    res.json(rows.map(row => ({ ...row, modules_enabled: !!Number(row.modules_enabled) })));
+  } catch (e) { errServer(res, e); }
+});
+
+app.put('/api/admin/company-access/:companyNo', auth, requireAdmin, async (req, res) => {
+  const companyNo = Number(req.params.companyNo);
+  if (!Number.isInteger(companyNo) || companyNo < 1 || companyNo > 10)
+    return res.status(400).json({ error: 'Numero compagnia non valido' });
+  try {
+    const c = await db();
+    await c.execute('UPDATE company_access SET modules_enabled=?,updated_by=? WHERE company_no=?',
+      [req.body?.enabled ? 1 : 0, req.user.id, companyNo]);
+    res.json({ ok: true });
+  } catch (e) { errServer(res, e); }
+});
+
+app.post('/api/feedback', auth, async (req, res) => {
+  const message = String(req.body?.message || '').trim();
+  if (!message) return res.status(400).json({ error: 'Scrivi un messaggio prima di inviarlo' });
+  if (message.length > 2000) return res.status(400).json({ error: 'Il messaggio può contenere al massimo 2000 caratteri' });
+  try {
+    const c = await db();
+    await c.execute('INSERT INTO user_feedback (user_id,message) VALUES (?,?)', [req.user.id, message]);
+    res.json({ ok: true });
+  } catch (e) { errServer(res, e); }
+});
+
+app.get('/api/admin/feedback', auth, requireAdmin, async (req, res) => {
+  try {
+    const c = await db();
+    const [rows] = await c.execute(
+      `SELECT f.id,f.message,f.status,f.created_at,u.full_name,u.username,u.academy_company_no
+       FROM user_feedback f JOIN users u ON u.id=f.user_id
+       ORDER BY CASE WHEN f.status='new' THEN 0 ELSE 1 END,f.created_at DESC LIMIT 200`
+    );
+    res.json(rows);
+  } catch (e) { errServer(res, e); }
+});
+
+app.put('/api/admin/feedback/:id/read', auth, requireAdmin, async (req, res) => {
+  try {
+    const c = await db();
+    const [result] = await c.execute("UPDATE user_feedback SET status='read' WHERE id=?", [req.params.id]);
+    if (!result.affectedRows) return res.status(404).json({ error: 'Feedback non trovato' });
+    res.json({ ok: true });
+  } catch (e) { errServer(res, e); }
+});
+
 app.get('/api/admin/users', auth, requireAdmin, async (req, res) => {
   try {
     const c = await db();
     // Ricerca per nome: parametrizzata (niente concatenazione di input) e con
     // i caratteri jolly di LIKE neutralizzati, così "50%" cerca davvero "50%".
     const q = String(req.query.q || '').trim();
-    let sql = 'SELECT id,username,email,full_name,nome,cognome,military_rank,role,can_access_finance,can_access_2compagnia,is_admin,created_at FROM users';
+    let sql = 'SELECT id,username,email,full_name,nome,cognome,military_rank,role,academy_year_no,academy_company_no,can_access_finance,can_access_2compagnia,is_admin,created_at FROM users';
     const params = [];
     if (q) {
       const termine = '%' + q.replace(/[\\%_]/g, ch => '\\' + ch) + '%';
