@@ -12,7 +12,7 @@ const DOC_TITLE_PUBLIC = 'Portale Allievi Ufficiali';
 const SECTION_DOC_TITLES = {
   bacheca:'Bacheca annunci', comunicazioni:'Comunicazioni', calendario:'Calendario', liste:'Liste',
   'rapportini-pasti':'Rapportini pasti', 'shop-kaps':'Shop',
-  strumenti:'Strumenti', caffe:'Offri un caffè', 'strumento-locked':'Strumento bloccato',
+  strumenti:'Strumenti', caffe:'Offri un caffè', feedback:'Feedback', 'strumento-locked':'Strumento bloccato',
   finanze:'Gestione finanze', voti:'Voti e registro', profilo:'Profilo', admin:'Gestione utenti'
 };
 
@@ -46,8 +46,8 @@ function canUseTool(tool, user){ return userHasPerm(tool.perm, user); }
 // Unico elenco dei permessi assegnabili: schedario 7 Compagnia, strumenti,
 // amministrazione. Nuovi permessi si aggiungono solo qui.
 const PERMISSIONS = [
-  { group:'Sezioni',        field:'can_access_2compagnia', label:'Schedario 7 Compagnia', icon:'🏛',
-    desc:"Comunicazioni, Liste, Calendario e Registro Voti. Include l'accesso ai voti: non esiste più un permesso separato." },
+  { group:'Compagnia',      field:'can_access_2compagnia', label:'Moduli della compagnia assegnata', icon:'🏛',
+    desc:"Sblocca Rapportini Pasti, Comunicazioni, Voti, Liste e Calendario per la compagnia scelta in fase di registrazione." },
   ...TOOLS.map(t => ({
     group:'Strumenti', field:t.perm, label:t.label, icon:t.icon,
     desc:`Sblocca lo strumento "${t.label}" nella sezione Strumenti.`
@@ -69,7 +69,6 @@ let vdb = {
 };
 let allLists = [], currentListTab = 'custom', openListId = null;
 let mealView = 'day', mealDateValue = '', mealDayData = null, mealForecastData = null;
-let mealCredits = 0, mealPaymentsReady = false;
 let bachecaInterval = null;
 let chatBadgeInterval = null;
 let comChatInterval = null;
@@ -236,7 +235,8 @@ async function api(method, path, body){
   try {
     r = await fetch(API+path, opts);
   } catch(e){
-    throw new Error('Impossibile contattare il server. Controlla la connessione e riprova tra qualche istante.');
+    const errore=new Error('Impossibile contattare il server. Controlla la connessione e riprova tra qualche istante.');
+    errore.retryable=true;throw errore;
   }
   const testo = await r.text();
   let data = null;
@@ -249,11 +249,10 @@ async function api(method, path, body){
     // che ha risposto qualcos'altro (la pagina del sito servita al posto della
     // rotta, oppure una pagina di errore dell'hosting).
     if(r.ok) throw new Error('Risposta inattesa dal server. Aggiorna la pagina e riprova.');
-    if(r.status === 502 || r.status === 503 || r.status === 504)
-      throw new Error('Server momentaneamente non disponibile. Riprova tra qualche istante.');
-    throw new Error(`Errore del server (${r.status}). Riprova più tardi.`);
+    if(r.status === 502 || r.status === 503 || r.status === 504){const errore=new Error('Server momentaneamente non disponibile. Riprova tra qualche istante.');errore.retryable=true;throw errore}
+    const errore=new Error(`Errore del server (${r.status}). Riprova più tardi.`);errore.status=r.status;throw errore;
   }
-  if(!r.ok) throw new Error(data.error || `Errore server (${r.status})`);
+  if(!r.ok){const errore=new Error(data.error || `Errore server (${r.status})`);errore.status=r.status;throw errore}
   return data;
 }
 
@@ -315,16 +314,10 @@ async function showApp(){
 async function apriSezioneRichiesta(){
   let sezione = null;
   let esitoSupporto = null;
-  let esitoAcquisto = null;
-  let sessionAcquisto = null;
-  let annuncioAnnullato = null;
   try {
     const params = new URLSearchParams(location.search);
     sezione = params.get('sezione');
     esitoSupporto = params.get('supporto');
-    esitoAcquisto = params.get('acquisto');
-    sessionAcquisto = params.get('session_id');
-    annuncioAnnullato = params.get('listing_id');
   } catch(e){}
   if(!sezione) return;
   try { history.replaceState(null, '', location.pathname); } catch(e){}
@@ -336,16 +329,6 @@ async function apriSezioneRichiesta(){
   await showPage(sezione, link || null);
   if(sezione==='caffe' && esitoSupporto){
     toast(esitoSupporto==='grazie'?'Grazie per la mancia e per il supporto al portale.':'Pagamento annullato',esitoSupporto==='grazie'?'ok':'info');
-  }
-  if(sezione==='shop-kaps' && esitoAcquisto==='verifica' && sessionAcquisto) await verificaAcquistoShop(sessionAcquisto);
-  if(sezione==='shop-kaps' && esitoAcquisto==='annullato'){
-    if(annuncioAnnullato){
-      try{const result=await api('POST','/api/shop-kaps/purchases/cancel',{listing_id:Number(annuncioAnnullato)});
-        if(result.purchased) toast('Il pagamento risulta completato. L’annuncio è stato aggiornato.','ok');
-        else toast('Pagamento annullato. L’articolo è di nuovo disponibile.','info');
-      }catch(e){toast(e.message,'err')}
-    } else toast('Pagamento annullato. L’articolo è ancora disponibile.','info');
-    await caricaShopArticoli();
   }
 }
 function _s(id){ document.getElementById(id).classList.remove('hidden') }
@@ -400,7 +383,7 @@ function stopChatBadgePolling(){
 }
 // ─────────────────────────────────────────────────────────────────
 
-// Pagine che restano dentro lo schedario "7 Compagnia" (finanze è passata a Strumenti)
+// Pagine protette dall'abilitazione dei moduli della compagnia assegnata.
 const COMPAGNIA_PAGES = ['rapportini-pasti','comunicazioni','liste','calendario','voti'];
 
 // Il rinfresco dei permessi non serve a OGNI click: una richiesta e una nuova
@@ -415,9 +398,9 @@ async function refreshCurrentUserThrottled(){
 
 async function showPage(id, link){
   await refreshCurrentUserThrottled();
-  // Blocco accesso sezione 7 Compagnia per utenti non autorizzati
-  if(COMPAGNIA_PAGES.includes(id) && !currentUser?.is_admin && !currentUser?.can_access_2compagnia){
-    toast('Non hai i permessi per accedere alla sezione 7 Compagnia','err');
+  // I moduli della compagnia assegnata si sbloccano solo con autorizzazione admin.
+  if(COMPAGNIA_PAGES.includes(id) && !currentUser?.is_admin && !currentUser?.can_access_2compagnia && !currentUser?.company_access_enabled){
+    toast('I moduli della tua compagnia non sono ancora stati abilitati','err');
     return;
   }
   // Strumenti: la voce è visibile a tutti, ma senza permesso si apre la
@@ -451,6 +434,10 @@ async function showPage(id, link){
   if(id==='calendario')    loadCalendario();
   if(id==='rapportini-pasti') loadRapportiniPasti();
   if(id==='shop-kaps')    loadShopKaps();
+  if(id==='feedback'){
+    const message=document.getElementById('feedbackMessage');
+    document.getElementById('feedbackChars').textContent=String(message.value.length);
+  }
   if(id==='caffe'){
     const params=new URLSearchParams(location.search);
     const esito=params.get('supporto');
@@ -476,15 +463,20 @@ async function refreshCurrentUser(){
 function applyPermissions(){
   if(!currentUser) return;
   const isAdmin = !!currentUser.is_admin;
-  const has2Comp = isAdmin || !!currentUser.can_access_2compagnia;
+  const has2Comp = isAdmin || !!currentUser.can_access_2compagnia || !!currentUser.company_access_enabled;
+  const academyCompany=Number(currentUser.academy_company_no||7);
+  const companyTitle=`${academyCompany}ª Compagnia`;
 
   document.getElementById('sb-section-admin').style.display    = isAdmin  ? '' : 'none';
   document.getElementById('sb-nav-admin').style.display        = isAdmin  ? '' : 'none';
   document.getElementById('sb-section-compagnia').style.display = '';
   document.getElementById('sb-nav-compagnia').style.display     = '';
+  document.getElementById('sb-section-compagnia').textContent=companyTitle;
+  document.getElementById('drawer-section-compagnia').textContent=companyTitle;
   document.querySelectorAll('[data-company-permission]').forEach(link => {
     link.style.display = has2Comp ? '' : 'none';
   });
+  document.querySelectorAll('[data-company-locked]').forEach(link=>link.style.display=has2Comp?'none':'');
 
   // La sezione Strumenti è sempre visibile: cambia solo lo stato dei lucchetti
   renderToolsNav();
@@ -509,7 +501,8 @@ function applyPermissions(){
 // da "Tutti gli Strumenti", così non compaiono due volte nella navigazione.
 function renderToolsNav(){
   const indice = `<a class="sb-link" onclick="showPage('strumenti',this)"><span class="sb-icon">🧰</span>Tutti gli Strumenti</a>`+
-    `<a class="sb-link" onclick="showPage('caffe',this)"><span class="sb-icon">☕</span>Offri un caffè</a>`;
+    `<a class="sb-link" onclick="showPage('caffe',this)"><span class="sb-icon">☕</span>Offri un caffè</a>`+
+    `<a class="sb-link" onclick="showPage('feedback',this)"><span class="sb-icon">💬</span>Feedback</a>`;
   ['sb-nav-strumenti','drawer-nav-strumenti'].forEach(id => {
     const nav = document.getElementById(id);
     if(!nav) return;
@@ -523,7 +516,7 @@ function renderToolsNav(){
 function renderToolsGrid(){
   const grid = document.getElementById('toolsGrid');
   if(!grid) return;
-  grid.innerHTML = TOOLS.map(t => {
+  const toolsHtml = TOOLS.map(t => {
     const ok = canUseTool(t);
     return `<div class="tool-card${ok?'':' tool-locked'}" onclick="openTool('${t.key}',null)">
       <div class="tool-card-icon">${ok?t.icon:'🔒'}</div>
@@ -531,7 +524,11 @@ function renderToolsGrid(){
       <div class="tool-card-desc">${escHtml(t.desc)}</div>
       <div class="tool-card-state ${ok?'tool-state-on':'tool-state-off'}">${ok?'✓ Sbloccato':'🔒 Non sbloccato'}</div>
     </div>`;
-  }).join('') || '<div style="color:var(--text3);font-family:var(--font-mono);font-size:.72rem;padding:1rem">Nessuno strumento disponibile.</div>';
+  }).join('');
+  grid.innerHTML = toolsHtml + `<div class="tool-card" onclick="showPage('feedback',null)">
+      <div class="tool-card-icon">💬</div><div class="tool-card-name">Feedback</div>
+      <div class="tool-card-desc">Invia una domanda, segnala un problema o proponi un miglioramento agli amministratori.</div>
+      <div class="tool-card-state tool-state-on">Scrivi agli amministratori</div></div>`;
 }
 
 // La nav Strumenti viene rigenerata a ogni refresh permessi: il riferimento al
@@ -575,15 +572,25 @@ function switchAuthTab(tab){
   document.getElementById('tabRegister').classList.toggle('active',!isLogin);
   document.getElementById('authError').style.display='none';
 }
+let loginInCorso=false;
 async function doLogin(){
+  if(loginInCorso)return;
   const username=document.getElementById('loginUser').value.trim();
   const password=document.getElementById('loginPass').value;
   if(!username||!password){ showAuthError('Inserisci username e password'); return }
+  loginInCorso=true;
+  const pulsante=document.querySelector('#formLogin button.btn-gold');
+  if(pulsante){pulsante.disabled=true;pulsante.dataset.label=pulsante.textContent;pulsante.textContent='Accesso…'}
   try {
-    const data=await api('POST','/api/auth/login',{username,password});
+    let data;
+    for(let tentativo=0;;tentativo++){
+      try{data=await api('POST','/api/auth/login',{username,password});break}
+      catch(e){if(!e.retryable&&e.status!==500)throw e;if(tentativo>=1)throw e;await new Promise(resolve=>setTimeout(resolve,450))}
+    }
     token=data.token; localStorage.setItem('jwt',token); currentUser=data.user;
     await showApp(); toast('Benvenuto, '+(currentUser.full_name||currentUser.username));
   } catch(e){ showAuthError(e.message) }
+  finally{loginInCorso=false;if(pulsante){pulsante.disabled=false;pulsante.textContent=pulsante.dataset.label||'→  Entra nel Portale'}}
 }
 async function doRegister(){
   const username = document.getElementById('regUser').value.trim();
@@ -592,15 +599,27 @@ async function doRegister(){
   const cognome  = document.getElementById('regCognome').value.trim();
   const password = document.getElementById('regPass').value;
   const password2= document.getElementById('regPass2').value;
+  const academy_year_no=Number(document.getElementById('regAcademyYear').value);
+  const academy_company_no=Number(document.getElementById('regAcademyCompany').value);
   if(!username||!email||!nome||!cognome||!password){ showAuthError('Compila tutti i campi obbligatori'); return }
+  if(!academy_year_no||!academy_company_no){ showAuthError('Seleziona anno e compagnia'); return }
   if(password!==password2){ showAuthError('Le password non coincidono'); return }
   if(password.length<12){ showAuthError('Password troppo corta (min 12 caratteri)'); return }
   try {
-    await api('POST','/api/auth/register',{username,email,password,nome,cognome});
+    await api('POST','/api/auth/register',{username,email,password,nome,cognome,academy_year_no,academy_company_no});
     toast('Account creato! Ora accedi.','info');
     switchAuthTab('login');
     document.getElementById('loginUser').value=username;
   } catch(e){ showAuthError(e.message) }
+}
+function aggiornaCompagnieRegistrazione(){
+  const year=Number(document.getElementById('regAcademyYear').value);
+  const company=document.getElementById('regAcademyCompany');
+  const companies=year===1?[1,2,3,4,5]:year===2?[6,7,8,9,10]:[];
+  company.innerHTML=companies.length
+    ? '<option value="">Seleziona compagnia</option>'+companies.map(n=>`<option value="${n}">${n}ª Compagnia</option>`).join('')
+    : '<option value="">Prima seleziona l’anno</option>';
+  company.disabled=!companies.length;
 }
 function showAuthError(msg){ const el=document.getElementById('authError');el.textContent='⚠ '+msg;el.style.display='block' }
 
@@ -748,8 +767,9 @@ async function loadProfile(){
   document.getElementById('prof-avatar').textContent = getInitials(currentUser.full_name||currentUser.username);
   document.getElementById('prof-username').textContent = '@'+currentUser.username;
   document.getElementById('prof-email').textContent = currentUser.email||'—';
-  const companyNumber=Number(currentUser.company_id||2);
-  document.getElementById('prof-company').textContent=`${companyNumber===2?7:companyNumber}ª Compagnia`;
+  const companyNumber=Number(currentUser.academy_company_no||7);
+  const companyYear=Number(currentUser.academy_year_no||2);
+  document.getElementById('prof-company').textContent=`${companyYear}° anno · ${companyNumber}ª Compagnia`;
   document.getElementById('prof-role-badge').innerHTML = roleBadge(currentUser.role, currentUser.is_admin) ||
     '<span class="role-badge role-none">Allievo</span>';
   document.getElementById('prof-nome').value     = currentUser.nome||'';
@@ -759,8 +779,8 @@ async function loadProfile(){
   document.getElementById('prof-year').value     = currentUser.academic_year||'1° Anno';
   document.getElementById('prof-course').value   = currentUser.course_code||'';
   document.getElementById('profileCompletionNotice').classList.toggle('hidden',!!currentUser.course_code);
-  const has2c = userHasPerm('can_access_2compagnia');
-  document.getElementById('prof-perm-2comp').textContent  = has2c ? '✓ Abilitato' : '✗ Non abilitato';
+  const has2c = userHasPerm('can_access_2compagnia') || !!currentUser.company_access_enabled;
+  document.getElementById('prof-perm-2comp').textContent  = has2c ? '✓ Abilitato' : '✗ In attivazione';
   document.getElementById('prof-perm-2comp').className    = 'perm-indicator '+(has2c?'perm-ok':'perm-no');
   const hasFin = userHasPerm('can_access_finance');
   document.getElementById('prof-perm-finance').textContent = hasFin ? '✓ Sbloccato' : '✗ Non sbloccato';
@@ -832,50 +852,13 @@ async function loadRapportiniPasti(resetOverrides=true){
     // sole eccezioni temporanee, così il reset non può sovrapporsi a un PUT.
     await mealSaveQueue;
     const reset=resetOverrides?'&reset=1':'';
-    const creditiPromise=aggiornaCreditiPasti().catch(()=>{
-      mealCredits=0; mealPaymentsReady=false;
-    });
     const forecast=await api('GET',`/api/rapportini-pasti/previsionale?data=${encodeURIComponent(mealDateValue)}${reset}`);
     const day=await api('GET',`/api/rapportini-pasti?data=${encodeURIComponent(mealDateValue)}${reset}`);
-    await creditiPromise;
     mealDayData=day; mealForecastData=forecast;
     renderMealPage();
   }catch(e){
     box.innerHTML=`<div class="alert alert-warn">${escHtml(e.message)}</div>`;
   }
-}
-async function aggiornaCreditiPasti(){
-  const params=new URLSearchParams(location.search);
-  const pagamento=params.get('pagamento');
-  const sessionId=params.get('session_id');
-  if(pagamento==='successo'&&sessionId){
-    try{
-      let verifica={pending:true};
-      for(let tentativo=0;tentativo<6&&verifica.pending;tentativo++){
-        verifica=await api('GET',`/api/rapportini-pasti/crediti/conferma?session_id=${encodeURIComponent(sessionId)}`);
-        if(verifica.pending) await new Promise(resolve=>setTimeout(resolve,1200));
-      }
-      toast(verifica.pending?'Pagamento in verifica; i crediti appariranno appena confermato':'Pagamento confermato: 3 crediti aggiunti',verifica.pending?'info':'ok');
-      if(verifica.pending) setTimeout(()=>aggiornaCreditiPasti().catch(()=>{}),3000);
-    }catch(e){toast(e.message,'err')}
-    params.delete('pagamento');params.delete('session_id');
-    const query=params.toString();
-    history.replaceState({},'',`${location.pathname}${query?`?${query}`:''}${location.hash}`);
-  }else if(pagamento==='annullato'){
-    toast('Pagamento annullato','err');
-    params.delete('pagamento');
-    const query=params.toString();
-    history.replaceState({},'',`${location.pathname}${query?`?${query}`:''}${location.hash}`);
-  }
-  const info=await api('GET','/api/rapportini-pasti/crediti');
-  mealCredits=Math.max(0,Number(info.credits)||0);
-  mealPaymentsReady=!!info.paymentsReady;
-  const balance=document.getElementById('mealCreditBalance');
-  if(balance) balance.textContent=`Crediti: ${mealCredits}`;
-  const buy=document.getElementById('mealBuyCreditsButton');
-  if(buy){buy.disabled=!mealPaymentsReady;buy.title=mealPaymentsReady?'Acquista 3 esportazioni per 1 €':'Pagamenti in configurazione';}
-  const exp=document.getElementById('mealExportButton');
-  if(exp) exp.disabled=mealCredits<1;
 }
 function cambiaDataPasti(value){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(value)) return;
@@ -892,8 +875,8 @@ function renderMealPage(){
   const allServitoControl=document.getElementById('mealAllServitoControl');
   if(allServitoControl) allServitoControl.classList.toggle('hidden',!canEdit);
   const exportButton=document.getElementById('mealExportButton');
-  exportButton.disabled=mealCredits<1;
-  exportButton.title=mealCredits>0?'Consuma 1 credito per scaricare l’Excel':'Acquista crediti per esportare il rapportino';
+  exportButton.disabled=false;
+  exportButton.title='Esportazione inclusa nell’accesso ai moduli della compagnia';
   if(!data) return;
   const dateLabel=new Date(`${data.date}T12:00:00`).toLocaleDateString('it-IT',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
   document.getElementById('mealListTitle').textContent=`${mealView==='forecast'?'Previsionale':'Rapporto'} · ${dateLabel}`;
@@ -903,15 +886,14 @@ function renderMealPage(){
     return `<div class="stat-box"><div class="stat-label">${meal[0].toUpperCase()+meal.slice(1)}</div><div style="display:grid;grid-template-columns:1fr 1fr;gap:.28rem;margin-top:.5rem;font-family:var(--font-m);font-size:.66rem"><span>Servito <strong>${c.servito}</strong></span><span>Sacchetto <strong>${c.sacchetto}</strong></span><span>Self <strong>${c.self}</strong></span><span>Buoni <strong>${c.buono_pasto}</strong></span></div></div>`;
   }).join('');
   const alerts=[];
-  if(!mealPaymentsReady) alerts.push('<div class="alert alert-info" style="margin-bottom:.6rem">Pagamenti non ancora configurati: l’acquisto dei crediti sarà disponibile dopo il collegamento del conto Stripe.</div>');
   const people=data.students||[];
   const withoutCourse=people.filter(p=>!p.courseCode).length;
   if(withoutCourse) alerts.push(`<div class="alert alert-info" style="margin-bottom:.6rem">${withoutCourse} allievi non hanno un corso assegnato nel profilo, necessario per applicare l’orario automatico.</div>`);
   const coursesWithoutSchedule=people.filter(p=>['SCIENZE_STRATEGICHE','GIURISPRUDENZA','MEDICINA'].includes(String(p.courseCode||'').trim().toUpperCase())).length;
   if(coursesWithoutSchedule) alerts.push(`<div class="alert alert-info" style="margin-bottom:.6rem">${coursesWithoutSchedule} allievi di Scienze strategiche, Giurisprudenza o Medicina: per questi corsi non è stato fornito un orario automatico, quindi i pasti restano da definire.</div>`);
-  if(!canEdit) alerts.push('<div class="alert alert-info" style="margin-bottom:1rem">Visualizzazione in sola lettura. Gli amministratori gestiscono le variazioni; puoi esportare il prospetto usando 1 credito.</div>');
+  if(!canEdit) alerts.push('<div class="alert alert-info" style="margin-bottom:1rem">Visualizzazione in sola lettura. Gli amministratori gestiscono le variazioni; l’esportazione Excel è inclusa.</div>');
   document.getElementById('mealMessage').innerHTML=alerts.join('');
-  if(!people.length){ document.getElementById('mealStudents').innerHTML='<div class="text-muted" style="padding:1rem">Nessun allievo AU con accesso alla 7ª Compagnia da inserire nel rapportino.</div>'; return; }
+  if(!people.length){ document.getElementById('mealStudents').innerHTML='<div class="text-muted" style="padding:1rem">Nessun allievo AU della compagnia da inserire nel rapportino.</div>'; return; }
   const groups=new Map();
   people.forEach(p=>{if(!groups.has(p.course))groups.set(p.course,[]);groups.get(p.course).push(p)});
   for(const roster of groups.values()) roster.sort((a,b)=>
@@ -992,7 +974,6 @@ function impostaTuttiServito(control){
 }
 async function esportaRapportinoPasti(){
   if(!mealDateValue) return;
-  if(mealCredits<1){toast('Acquista il pacchetto da 1 € per 3 esportazioni','err');return}
   const button=document.getElementById('mealExportButton');
   const labelOriginale=button.textContent;
   button.disabled=true;
@@ -1001,33 +982,14 @@ async function esportaRapportinoPasti(){
   try{
     await mealSaveQueue;
     const r=await fetch(`${API}/api/rapportini-pasti/export?data=${encodeURIComponent(mealDateValue)}`,{headers:{Authorization:`Bearer ${token}`}});
-    if(!r.ok){let d={};try{d=await r.json()}catch{}if(r.status===402) await aggiornaCreditiPasti();throw new Error(d.error||'Esportazione non riuscita')}
+    if(!r.ok){let d={};try{d=await r.json()}catch{}throw new Error(d.error||'Esportazione non riuscita')}
     const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');
     a.href=url;a.download=`RAPPORTINO_PASTI_${mealDateValue}.xlsx`;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
-    const residui=r.headers.get('X-Meal-Report-Credits');
-    if(residui!==null){mealCredits=Math.max(0,Number(residui)||0);document.getElementById('mealCreditBalance').textContent=`Crediti: ${mealCredits}`}
   }catch(e){toast(e.message,'err')}
   finally{
-    button.disabled=mealCredits<1;
+    button.disabled=false;
     button.removeAttribute('aria-busy');
     button.textContent=labelOriginale;
-  }
-}
-
-async function acquistaCreditiPasti(){
-  const button=document.getElementById('mealBuyCreditsButton');
-  if(!mealPaymentsReady){toast('Pagamenti non ancora configurati','err');return}
-  button.disabled=true;
-  const label=button.textContent;
-  button.textContent='⏳ Apertura pagamento…';
-  try{
-    const result=await api('POST','/api/rapportini-pasti/crediti/acquista',{});
-    if(!result.url) throw new Error('Link di pagamento non disponibile');
-    window.location.assign(result.url);
-  }catch(e){
-    toast(e.message,'err');
-    button.disabled=false;
-    button.textContent=label;
   }
 }
 
@@ -1049,11 +1011,6 @@ async function offriCaffe(amountCents, button){
 // Quando si torna dal Checkout con il tasto Indietro, il browser può
 // ripristinare la pagina dalla cache con il pulsante ancora in caricamento.
 window.addEventListener('pageshow',()=>{
-  const button=document.getElementById('mealBuyCreditsButton');
-  if(!button) return;
-  button.textContent='1 € · 3 esportazioni';
-  button.disabled=!mealPaymentsReady;
-  button.removeAttribute('aria-busy');
   document.querySelectorAll('[data-coffee-button]').forEach(b=>{
     b.disabled=false;
     b.textContent=b.dataset.label||b.textContent;
@@ -1110,19 +1067,8 @@ async function deletePost(id){
 // ── SHOP ──────────────────────────────────────────────────────────
 let shopSearchTimer=null;
 let shopEditingId=null;
-let shopCommissionPct=15;
-let shopPaymentsReady=false;
 function loadShopKaps(){
   document.getElementById('shopSellerPanel').classList.remove('hidden');
-  const adminPanel=document.getElementById('shopAdminSettlements');
-  adminPanel.classList.toggle('hidden',!currentUser?.is_admin);
-  if(currentUser?.is_admin) caricaShopSaldi();
-  api('GET','/api/shop-kaps/config').then(config=>{
-    shopCommissionPct=Number(config.commission_percent);
-    shopPaymentsReady=!!config.payments_ready;
-    document.getElementById('shopCommissionInfo').textContent=`Il prezzo mostrato è quello pagato dall’acquirente. La piattaforma trattiene il ${shopCommissionPct}% e l’amministrazione consegna manualmente al venditore il saldo netto.`;
-    caricaShopArticoli();
-  }).catch(e=>toast(e.message,'err'));
   caricaShopArticoli();
 }
 function cercaShopArticoli(){clearTimeout(shopSearchTimer);shopSearchTimer=setTimeout(()=>caricaShopArticoli(),220)}
@@ -1136,20 +1082,12 @@ async function caricaShopArticoli(){
     if(!rows.length){box.innerHTML='<div class="card" style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--text3)">Nessun articolo trovato.</div>';return}
     box.innerHTML=rows.map(item=>{
       const bought=item.status==='purchased';
-      const status=bought?'<span class="badge badge-blue">Comprato</span>':'<span class="badge badge-green">Non venduto</span>';
-      const amount=(Number(item.price_cents)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'});
+      const status=bought?'<span class="badge badge-blue">Venduto</span>':'<span class="badge badge-green">Disponibile</span>';
+      const amount=Number(item.price_cents)===0?'Gratis':(Number(item.price_cents)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'});
       const categories={abbigliamento:'Abbigliamento',elettronica:'Elettronica',libri:'Libri e studio',sport:'Sport',altro:'Altro'};
       let actions='';
-      if(item.purchased_by_me) actions=`<button class="btn btn-sm btn-gold" onclick="mostraTelefonoShop(${Number(item.id)},this)">Mostra telefono del venditore</button>`;
-      else if(!bought&&!item.mine) actions=shopPaymentsReady
-        ? `<button class="btn btn-sm btn-gold" onclick="acquistaShop(${Number(item.id)},this)">Compra · ${amount}</button>`
-        : '<span class="text-muted" style="font-size:.7rem">Pagamenti temporaneamente non disponibili</span>';
-      else if(!bought&&item.mine) actions=item.pending
-        ? '<span class="badge badge-amber">Pagamento in verifica</span>'
-        : `<button class="btn btn-sm" onclick="modificaShopArticolo(${Number(item.id)})">Modifica</button> <button class="btn btn-sm btn-red" onclick="eliminaShopArticolo(${Number(item.id)})">Elimina</button>`;
-      const appliedRate=item.commission_percent==null?shopCommissionPct:Number(item.commission_percent);
-      const sellerInfo=item.mine&&bought?`<div style="margin-top:.7rem;padding:.65rem;background:var(--surface2);border-radius:var(--r)"><div>Commissione (${appliedRate}%): <strong>${(Number(item.commission_cents||0)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'})}</strong></div><div>Il tuo ricavo netto: <strong>${(Number(item.seller_net_cents||0)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'})}</strong></div><div style="margin-top:.25rem;color:var(--text3)">${item.seller_paid_at?'Saldo consegnato':'Saldo in attesa di consegna'}</div></div>`:'';
-      return `<article class="card" style="margin:0"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:.6rem"><div class="card-title">${escHtml(item.item_name)}</div>${status}</div><div style="font-family:var(--font-u);font-size:1.15rem;color:var(--gold);margin:.6rem 0">${amount}</div><span class="badge badge-gold">${escHtml(categories[item.category]||'Altro')}</span>${item.description?`<p style="margin:.6rem 0;color:var(--text2)">${escHtml(item.description)}</p>`:''}${item.mine?'<div style="font-size:.7rem;color:var(--text3);margin:.55rem 0">Il tuo annuncio</div>':''}${sellerInfo}<div style="margin-top:.7rem">${actions}</div></article>`;
+      if(!bought&&item.mine) actions=`<button class="btn btn-sm btn-gold" onclick="segnaVendutoShop(${Number(item.id)},this)">Segna come venduto</button> <button class="btn btn-sm" onclick="modificaShopArticolo(${Number(item.id)})">Modifica</button> <button class="btn btn-sm btn-red" onclick="eliminaShopArticolo(${Number(item.id)})">Elimina</button>`;
+      return `<article class="card" style="margin:0"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:.6rem"><div class="card-title">${escHtml(item.item_name)}</div>${status}</div><div style="font-family:var(--font-u);font-size:1.15rem;color:var(--gold);margin:.6rem 0">${amount}</div><span class="badge badge-gold">${escHtml(categories[item.category]||'Altro')}</span>${item.description?`<p style="margin:.6rem 0;color:var(--text2)">${escHtml(item.description)}</p>`:''}<div style="margin-top:.6rem;color:var(--text2);font-size:.78rem">Venditore: <strong>${escHtml(item.seller_name||'Allievo')}</strong><br>Contatto: <strong>${escHtml(item.seller_phone||'—')}</strong></div>${item.mine?'<div style="font-size:.7rem;color:var(--text3);margin:.55rem 0">Il tuo annuncio</div>':''}<div style="margin-top:.7rem">${actions}</div></article>`;
     }).join('');
   }catch(e){box.innerHTML=`<div class="alert alert-warn" style="grid-column:1/-1">${escHtml(e.message)}</div>`}
 }
@@ -1180,6 +1118,12 @@ async function eliminaShopArticolo(id){
   try{await api('DELETE',`/api/shop-kaps/listings/${id}`);toast('Annuncio eliminato');await caricaShopArticoli()}
   catch(e){toast(e.message,'err')}
 }
+async function segnaVendutoShop(id,button){
+  if(!confirm('Confermi di aver venduto questo articolo?'))return;
+  button.disabled=true;
+  try{await api('POST',`/api/shop-kaps/listings/${id}/sold`,{});toast('Annuncio segnato come venduto');await caricaShopArticoli()}
+  catch(e){button.disabled=false;toast(e.message,'err')}
+}
 async function salvaShopArticolo(){
   const name=document.getElementById('shopItemName').value.trim();
   const price=document.getElementById('shopItemPrice').value;
@@ -1193,39 +1137,6 @@ async function salvaShopArticolo(){
     const edited=!!shopEditingId;annullaModificaShop();
     toast(edited?'Modifiche salvate':'Annuncio pubblicato');await caricaShopArticoli();
   }catch(e){toast(e.message,'err')}
-}
-async function acquistaShop(id,button){
-  if(button.disabled)return;
-  button.disabled=true;button.textContent='Apertura pagamento…';
-  try{const data=await api('POST',`/api/shop-kaps/listings/${id}/checkout`,{});location.assign(data.url)}
-  catch(e){toast(e.message,'err');button.disabled=false;button.textContent='Compra'}
-}
-async function verificaAcquistoShop(sessionId){
-  try{
-    const result=await api('GET','/api/shop-kaps/purchases/confirm?session_id='+encodeURIComponent(sessionId));
-    if(result.pending)toast('Il pagamento è ancora in elaborazione. Aggiorna tra poco.','info');
-    else toast('Pagamento confermato. Il numero del venditore è ora disponibile.','ok');
-    await caricaShopArticoli();
-  }catch(e){toast(e.message,'err')}
-}
-async function mostraTelefonoShop(id,button){
-  button.disabled=true;
-  try{const data=await api('GET',`/api/shop-kaps/purchases/${id}/phone`);button.textContent=data.phone;button.disabled=false}
-  catch(e){button.disabled=false;toast(e.message,'err')}
-}
-async function caricaShopSaldi(){
-  const box=document.getElementById('shopSettlementsList');
-  try{
-    const rows=await api('GET','/api/shop-kaps/admin/settlements');
-    if(!rows.length){box.innerHTML='<div style="padding:.8rem;color:var(--text3)">Nessun saldo in attesa.</div>';return}
-    box.innerHTML=rows.map(row=>`<div style="display:flex;justify-content:space-between;align-items:center;gap:.8rem;padding:.75rem 0;border-top:1px solid var(--border);flex-wrap:wrap"><div><strong>${escHtml(row.seller_name||'Venditore')}</strong> · ${escHtml(row.item_name)}<br><span style="color:var(--text3)">${escHtml(row.seller_email||'')} · ${escHtml(row.seller_phone)}<br>Incassato ${(Number(row.price_cents)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'})} · commissione ${(Number(row.commission_cents)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'})} · da consegnare ${(Number(row.seller_net_cents)/100).toLocaleString('it-IT',{style:'currency',currency:'EUR'})}</span></div><button class="btn btn-sm btn-gold" onclick="segnaSaldoShopConsegnato(${Number(row.id)},this)">Segna consegnato</button></div>`).join('');
-  }catch(e){box.innerHTML=`<div class="alert alert-warn">${escHtml(e.message)}</div>`}
-}
-async function segnaSaldoShopConsegnato(id,button){
-  if(!confirm('Confermi di aver consegnato al venditore il ricavo netto?'))return;
-  button.disabled=true;
-  try{await api('POST',`/api/shop-kaps/admin/settlements/${id}/paid`,{});toast('Saldo segnato come consegnato');await caricaShopSaldi();await caricaShopArticoli()}
-  catch(e){button.disabled=false;toast(e.message,'err')}
 }
 // ── COMUNICAZIONI ──────────────────────────────────────────────────
 function startComPolling(){
@@ -2144,7 +2055,7 @@ async function deleteTx(id){
 
 // ── VOTI ───────────────────────────────────────────────────────────
 async function loadVoti(){
-  const locked=!userHasPerm('can_access_2compagnia');   // il Registro Voti segue il permesso 2 Compagnia
+  const locked=!userHasPerm('can_access_2compagnia')&&!currentUser?.company_access_enabled;
   document.getElementById('voti-locked').classList.toggle('hidden',!locked);
   document.getElementById('voti-content').classList.toggle('hidden',locked);
   if(locked) return;
@@ -2815,6 +2726,7 @@ async function loadAdminUsers(){
         <td style="color:var(--text3)">${u.id}</td>
         <td>${escHtml(u.username)}</td>
         <td style="color:var(--text2)">${escHtml(u.cognome&&u.nome ? u.cognome+' '+u.nome : u.full_name||'—')}</td>
+        <td style="color:var(--text2);white-space:nowrap">${Number(u.academy_year_no||2)}° anno · ${Number(u.academy_company_no||7)}ª</td>
         <td>${roleBadge(u.role,u.is_admin)||'<span class="role-badge role-none">Allievo</span>'}</td>
         <td style="color:var(--text3);font-size:.65rem">${fmtDate(u.created_at?.slice(0,10))}</td>
         <td><div class="perm-summary">${permSummaryBadges(u)}</div></td>
@@ -2823,8 +2735,63 @@ async function loadAdminUsers(){
           <button class="btn btn-sm btn-blue" onclick="generaLinkReset(${u.id},'${escHtml(u.username)}')" title="Genera un link per reimpostare la password">🔑</button>
           <button class="btn btn-sm btn-red" onclick="deleteUser(${u.id},'${escHtml(u.username)}')">🗑</button>
         </td>
-      </tr>`).join('') || `<tr><td colspan="7" style="text-align:center;color:var(--text3);font-family:var(--font-mono);font-size:.7rem;padding:1.6rem">${q?'Nessun utente trovato per «'+escHtml(q)+'»':'Nessun utente registrato'}</td></tr>`;
+      </tr>`).join('') || `<tr><td colspan="8" style="text-align:center;color:var(--text3);font-family:var(--font-mono);font-size:.7rem;padding:1.6rem">${q?'Nessun utente trovato per «'+escHtml(q)+'»':'Nessun utente registrato'}</td></tr>`;
+    await caricaFeedbackAdmin();
+    await caricaAccessoCompagnieAdmin();
   } catch(e){toast(e.message,'err')}
+}
+
+async function inviaFeedback(){
+  const area=document.getElementById('feedbackMessage');
+  const message=area.value.trim();
+  if(!message){toast('Scrivi un messaggio prima di inviarlo','err');return}
+  const button=document.getElementById('feedbackSendButton');
+  button.disabled=true;
+  try{
+    await api('POST','/api/feedback',{message});
+    area.value='';document.getElementById('feedbackChars').textContent='0';
+    toast('Feedback inviato agli amministratori. Grazie!','ok');
+    await showPage('strumenti',null);
+  }catch(e){toast(e.message,'err')}
+  finally{button.disabled=false}
+}
+
+async function caricaFeedbackAdmin(){
+  const box=document.getElementById('adminFeedbackList');
+  if(!box||!currentUser?.is_admin)return;
+  try{
+    const rows=await api('GET','/api/admin/feedback');
+    if(!rows.length){box.innerHTML='<div class="text-muted" style="padding:.7rem">Nessun feedback ricevuto.</div>';return}
+    box.innerHTML=rows.map(row=>`<div style="padding:.8rem 0;border-top:1px solid var(--border);display:flex;gap:1rem;align-items:flex-start;justify-content:space-between;flex-wrap:wrap">
+      <div style="min-width:0;flex:1"><div><strong>${escHtml(row.full_name||row.username)}</strong> · ${Number(row.academy_company_no||7)}ª Compagnia · ${fmtDateTime(row.created_at)} <span class="badge ${row.status==='new'?'badge-amber':'badge-green'}">${row.status==='new'?'Nuovo':'Letto'}</span></div>
+      <div style="white-space:pre-wrap;color:var(--text2);margin-top:.35rem">${escHtml(row.message)}</div></div>
+      ${row.status==='new'?`<button class="btn btn-sm" onclick="segnaFeedbackLetto(${Number(row.id)},this)">Segna letto</button>`:''}</div>`).join('');
+  }catch(e){box.innerHTML=`<div class="alert alert-warn">${escHtml(e.message)}</div>`}
+}
+async function segnaFeedbackLetto(id,button){
+  button.disabled=true;
+  try{await api('PUT',`/api/admin/feedback/${id}/read`,{});await caricaFeedbackAdmin()}
+  catch(e){button.disabled=false;toast(e.message,'err')}
+}
+
+async function caricaAccessoCompagnieAdmin(){
+  const box=document.getElementById('adminCompanyAccessList');
+  if(!box||!currentUser?.is_admin)return;
+  try{
+    const rows=await api('GET','/api/admin/company-access');
+    box.innerHTML=rows.map(row=>`<div class="card" style="padding:.75rem;display:flex;justify-content:space-between;align-items:center;gap:.7rem">
+      <div><strong>${Number(row.company_no)}ª Compagnia</strong><div class="text-muted" style="font-size:.7rem">${row.modules_enabled?'Accesso attivo':'In attesa di attivazione'}</div></div>
+      <button class="btn btn-sm ${row.modules_enabled?'btn-red':'btn-gold'}" onclick="impostaAccessoCompagnia(${Number(row.company_no)},${row.modules_enabled?'false':'true'},this)">${row.modules_enabled?'Disabilita':'Abilita accesso'}</button>
+    </div>`).join('');
+  }catch(e){box.innerHTML=`<div class="alert alert-warn">${escHtml(e.message)}</div>`}
+}
+async function impostaAccessoCompagnia(companyNo,enabled,button){
+  button.disabled=true;
+  try{
+    await api('PUT',`/api/admin/company-access/${companyNo}`,{enabled});
+    await caricaAccessoCompagnieAdmin();
+    toast(`Accesso ${enabled?'abilitato':'disabilitato'} per la ${companyNo}ª Compagnia`,'ok');
+  }catch(e){button.disabled=false;toast(e.message,'err')}
 }
 
 // Riepilogo compatto dei permessi attivi, dal registro PERMISSIONS
@@ -2847,6 +2814,7 @@ function openUserPermModal(id){
   document.getElementById('upMeta').innerHTML =
     `@${escHtml(u.username)} · ID ${u.id}<br>`+
     `${escHtml(u.email||'email non indicata')}<br>`+
+    `${Number(u.academy_year_no||2)}° anno · ${Number(u.academy_company_no||7)}ª Compagnia<br>`+
     `Grado: ${escHtml(u.military_rank||'AU')} · Registrato il ${fmtDate(u.created_at?.slice(0,10))}`;
 
   document.getElementById('upRole').innerHTML = Object.entries(ROLE_LABELS)
